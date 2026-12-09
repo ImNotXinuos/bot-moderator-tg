@@ -5,10 +5,10 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 
-BOT_TOKEN = ***"BOT_TOKEN")
-PORT = int(os.getenv("PORT", 10000))
+token_env = os.environ.get("BOT_TOKEN")
+port_env = int(os.environ.get("PORT", 10000))
 
-bot = Bot(token=***
+bot = Bot(token=token_env)
 dp = Dispatcher()
 
 BAD_WORDS = ["спам", "казино", "крипта", "заработок"]
@@ -59,14 +59,14 @@ async def start_web_server():
     app.router.add_get("/healthz", handle_ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    site = web.TCPSite(runner, "0.0.0.0", port_env)
     await site.start()
 
 async def main():
-    if not BOT_TOKEN:
-        *** ValueError("BOT_TOKEN не задан!")
+    if not token_env:
+        raise ValueError("BOT_TOKEN не задан в Environment Variables на Render!")
     await start_web_server()
-    print(f"Web server started on port {PORT}")
+    print(f"Web server started on port {port_env}")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
