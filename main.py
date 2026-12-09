@@ -163,15 +163,16 @@ HELP_MESSAGE = (
     "🔗 <b>Модерация ссылок:</b>\n"
     "• <code>/declinelinks</code> или <code>/запретитьссылки</code> — включить авто-удаление ссылок и мут нарушителя на 15 минут.\n"
     "• <code>/allowlinks</code> или <code>/разрешитьссылки</code> — разрешить участникам присылать ссылки.\n\n"
-    "ℹ️ <code>/start</code> или <code>/старт</code> — информация о боте и настройке прав."
+    "ℹ️ <code>/start</code> или <code>/старт</code> — информация о боте и настройке прав (в личных сообщениях с ботом)."
 )
 
-@dp.message(Command("start", "старт"))
-async def cmd_start(message: types.Message):
+# /start и /help работают ТОЛЬКО в личных сообщениях с ботом (private)
+@dp.message(F.chat.type == "private", Command("start", "старт"))
+async def cmd_start_private(message: types.Message):
     await message.reply(START_MESSAGE, parse_mode="HTML")
 
-@dp.message(Command("help", "помощь"))
-async def cmd_help(message: types.Message):
+@dp.message(F.chat.type == "private", Command("help", "помощь"))
+async def cmd_help_private(message: types.Message):
     await message.reply(HELP_MESSAGE, parse_mode="HTML")
 
 @dp.message(Command("declinelinks", "запретитьссылки"))
@@ -284,6 +285,7 @@ async def handle_all_messages(message: types.Message):
     if message.chat.type == "private":
         return
 
+    # Админам разрешено всё
     if await is_admin(message.chat.id, message.from_user.id):
         return
 
