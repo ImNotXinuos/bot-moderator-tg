@@ -39,9 +39,11 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from dotenv import load_dotenv
-
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 # ───────────────────────── конфигурация ─────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
