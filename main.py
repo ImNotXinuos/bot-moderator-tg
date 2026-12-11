@@ -1,551 +1,649 @@
 import os
 import re
 import json
+import html
 import asyncio
-import base64
-from datetime import datetime, timedelta
-import aiohttp
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from aiohttp import web
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.filters import Command
-from aiogram.types import ChatPermissions
-from aiogram import BaseMiddleware
+from aiogram.types import ChatPermissions, InlineKeyboardMarkup, InlineKeyboardButton
 
-token_env = os.environ.get("BOT_TOKEN")
-port_env = int(os.environ.get("PORT", 10000))
+TOKEN = os.environ.get("BOT_TOKEN")
+PORT = int(os.environ.get("PORT", 10000))
+if not TOKEN:
+    raise ValueError("BOT_TOKEN не задан в Environment Variables на Render!")
 
-bot = Bot(token=token_env)
+bot = Bot(token=TOKEN)
 dp = Dispatcher()
-
-# Регулярка для ссылок: http/https, t.me, telegram.me, любые домены вида xxx.yyy
-LINK_REGEX = re.compile(
-    r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|[a-zA-Z0-9.-]+\.(?:com|ru|org|net|io|me|ai|xyz|info|biz|top|online|site|club|pro|tech|store|app|link|dev|co)(?:/\S*)?)",
-    re.IGNORECASE
-)
 
 USERS_CACHE_FILE = "users_cache.json"
 SETTINGS_FILE = "chat_settings.json"
 CHATS_FILE = "known_chats.json"
 
-# GitHub используется как удалённое хранилище резервных копий JSON.
-# Секретный токен читается только из Environment Variables Render.
-GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
-GH_OWNER = os.environ.get("GH_OWNER", "").strip()
-GH_REPO = os.environ.get("GH_REPO", "").strip()
-GH_BRANCH = os.environ.get("GH_BRANCH", "main").strip() or "main"
-GH_API = "https://api.github.com"
-GH_DATA_FILES = (USERS_CACHE_FILE, SETTINGS_FILE, CHATS_FILE)
-github_session = None
-backup_tasks = {}
+LINK_REGEX = re.compile(
+    r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|"
+    r"[a-zA-Z0-9.-]+\.(?:com|ru|org|net|io|me|ai|xyz|info|biz|top|online|site|club|pro|tech|store|app|link|dev|co)(?:/\S*)?)",
+    re.IGNORECASE,
+)
+
 
 def load_json(filename):
-    if os.path.exists(filename):
-        try:
-            with open(filename, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+    try:
+        with open(filename, "r", encoding="utf-8") as file:
+            data = json.load(file)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
 
 def save_json(filename, data):
     try:
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-        schedule_github_backup(filename)
-    except Exception as exc:
+        temp_name = filename + ".tmp"
+        with open(temp_name, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        os.replace(temp_name, filename)
+    except OSError as exc:
         print(f"Не удалось сохранить {filename}: {exc}")
 
 
-def github_is_configured():
-    return bool(GH_TOKEN and GH_OWNER and GH_REPO)
-
-
-def schedule_github_backup(filename):
-    """Планирует отправку изменённого JSON в GitHub с небольшой задержкой."""
-    if filename not in GH_DATA_FILES or not github_is_configured():
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-
-    previous = backup_tasks.get(filename)
-    if previous and not previous.done():
-        previous.cancel()
-    backup_tasks[filename] = loop.create_task(delayed_github_backup(filename))
-
-
-async def delayed_github_backup(filename):
-    try:
-        # Объединяем частые изменения одного файла в одну отправку.
-        await asyncio.sleep(2)
-        await upload_json_to_github(filename)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        print(f"Резервная копия {filename} в GitHub не обновлена: {exc}")
-
-
-async def github_request(method, path, **kwargs):
-    if not github_session:
-        raise RuntimeError("GitHub-сессия ещё не запущена")
-    url = f"{GH_API}{path}"
-    headers = {
-        "Authorization": f"Bearer {GH_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if "headers" in kwargs:
-        headers.update(kwargs.pop("headers"))
-    async with github_session.request(method, url, headers=headers, **kwargs) as response:
-        body = await response.text()
-        if response.status >= 400 and response.status != 404:
-            # Не выводим заголовки авторизации или сам токен в журнал.
-            raise RuntimeError(f"GitHub API вернул HTTP {response.status}: {body[:300]}")
-        if response.status == 404:
-            return 404, None
-        try:
-            return response.status, json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            raise RuntimeError("GitHub API вернул некорректный JSON")
-
-
-async def download_json_from_github(filename):
-    path = f"/repos/{GH_OWNER}/{GH_REPO}/contents/data/{filename}?ref={GH_BRANCH}"
-    status, result = await github_request("GET", path)
-    if status == 404:
-        return False
-    if not isinstance(result, dict) or "content" not in result:
-        raise RuntimeError(f"В GitHub не найдено содержимое файла {filename}")
-    encoded = result["content"].replace("\n", "")
-    raw = base64.b64decode(encoded)
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Файл {filename} должен содержать JSON-объект")
-    with open(filename, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    return True
-
-
-async def upload_json_to_github(filename):
-    if not github_is_configured():
-        return
-    with open(filename, "rb") as f:
-        raw = f.read()
-    # Проверяем, что локальный файл содержит корректный JSON перед отправкой.
-    json.loads(raw.decode("utf-8"))
-    encoded = base64.b64encode(raw).decode("ascii")
-    path = f"/repos/{GH_OWNER}/{GH_REPO}/contents/data/{filename}"
-    status, current = await github_request("GET", path + f"?ref={GH_BRANCH}")
-    payload = {
-        "message": f"Backup {filename}",
-        "content": encoded,
-        "branch": GH_BRANCH,
-    }
-    if status == 200 and isinstance(current, dict) and current.get("sha"):
-        payload["sha"] = current["sha"]
-    await github_request("PUT", path, json=payload)
-    print(f"Резервная копия {filename} сохранена в GitHub.")
-
-
-async def restore_json_files_from_github():
-    """Восстанавливает удалённые копии до начала обработки сообщений."""
-    if not github_is_configured():
-        print("GitHub backup не настроен: проверьте GH_TOKEN, GH_OWNER и GH_REPO.")
-        return
-
-    targets = {
-        USERS_CACHE_FILE: user_cache,
-        SETTINGS_FILE: chat_settings,
-        CHATS_FILE: known_chats,
-    }
-    for filename, target in targets.items():
-        try:
-            restored = await download_json_from_github(filename)
-            if restored:
-                loaded = load_json(filename)
-                target.clear()
-                target.update(loaded)
-                print(f"{filename} восстановлен из GitHub.")
-            else:
-                # При первом запуске создаём удалённую копию локального файла.
-                await upload_json_to_github(filename)
-        except Exception as exc:
-            # При временной ошибке GitHub бот продолжит работу с локальными файлами.
-            print(f"Не удалось восстановить {filename} из GitHub: {exc}")
-
 user_cache = load_json(USERS_CACHE_FILE)
-# settings: { str(chat_id): {"block_links": True} }
 chat_settings = load_json(SETTINGS_FILE)
 known_chats = load_json(CHATS_FILE)
 
+DEFAULT_SETTINGS = {
+    "block_links": True,
+    "antiflood": True,
+    "anticaps": True,
+    "antiraid": False,
+    "verification": False,
+    "rules": "Правила этого чата пока не добавлены. Администратор может установить их командой /правила текст правил.",
+}
 
-class ChatTrackerMiddleware(BaseMiddleware):
-    """Сохраняет группы, в которых бот получает сообщения."""
-    async def __call__(self, handler, event, data):
-        chat = getattr(event, "chat", None)
-        if chat and chat.type in ("group", "supergroup"):
-            cid = str(chat.id)
-            entry = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
-            if known_chats.get(cid) != entry:
-                known_chats[cid] = entry
-                save_json(CHATS_FILE, known_chats)
-        return await handler(event, data)
-
-
-def remember_chat(chat: types.Chat):
-    if not chat or chat.type not in ("group", "supergroup"):
-        return
-    cid = str(chat.id)
-    known_chats[cid] = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
-    save_json(CHATS_FILE, known_chats)
+# Временные данные в памяти процесса.
+message_history = defaultdict(lambda: deque(maxlen=30))
+join_history = defaultdict(lambda: deque(maxlen=30))
+raid_until = defaultdict(float)
+pending_verifications = {}
 
 
-async def notify_chats_about_restart():
-    """Отправляет список изменений во все ранее сохранённые группы."""
-    text = (
-        "🔄 <b>Бот перезапущен после обновления!</b>\n\n"
-        "<b>Что изменилось:</b>\n"
-        "• Обновлена система модерации ссылок и рекламы.\n"
-        "• Доступны команды блокировки и разблокировки участников.\n"
-        "• Доступны временный мут и досрочное снятие ограничений.\n"
-        "• Команды управления доступны администраторам чата.\n\n"
-        "🤖 Бот снова работает. Спасибо, что используете его!"
-    )
-    sent = failed = 0
-    for cid, info in list(known_chats.items()):
-        try:
-            await bot.send_message(int(info.get("id", cid)), text, parse_mode="HTML")
-            sent += 1
-        except Exception as exc:
-            failed += 1
-            print(f"Не удалось отправить уведомление в чат {cid}: {exc}")
-    print(f"Уведомления после обновления: отправлено {sent}, ошибок {failed}.")
-
-def is_links_blocked(chat_id: int) -> bool:
+def settings_for(chat_id):
     cid = str(chat_id)
-    # По умолчанию защита от ссылок включена (True)
-    return chat_settings.get(cid, {}).get("block_links", True)
-
-def set_links_blocked(chat_id: int, blocked: bool):
-    cid = str(chat_id)
-    if cid not in chat_settings:
+    if cid not in chat_settings or not isinstance(chat_settings[cid], dict):
         chat_settings[cid] = {}
-    chat_settings[cid]["block_links"] = blocked
-    save_json(SETTINGS_FILE, chat_settings)
-
-def remember_user(user: types.User):
-    if not user:
-        return
     changed = False
-    if user.username:
-        uname = user.username.lower().lstrip("@")
-        if user_cache.get(uname) != user.id:
-            user_cache[uname] = user.id
+    for key, value in DEFAULT_SETTINGS.items():
+        if key not in chat_settings[cid]:
+            chat_settings[cid][key] = value
             changed = True
     if changed:
-        save_json(USERS_CACHE_FILE, user_cache)
+        save_json(SETTINGS_FILE, chat_settings)
+    return chat_settings[cid]
 
-async def is_admin(chat_id: int, user_id: int) -> bool:
+
+def update_setting(chat_id, key, value):
+    settings_for(chat_id)[key] = value
+    save_json(SETTINGS_FILE, chat_settings)
+
+
+def remember_chat(chat):
+    if chat and chat.type in ("group", "supergroup"):
+        cid = str(chat.id)
+        known_chats[cid] = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
+        save_json(CHATS_FILE, known_chats)
+        settings_for(chat.id)
+
+
+def remember_user(user):
+    if user:
+        if user.username:
+            user_cache[user.username.lower().lstrip("@")] = user.id
+            save_json(USERS_CACHE_FILE, user_cache)
+
+
+async def is_admin(chat_id, user_id):
+    if not user_id:
+        return False
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return member.status in ["administrator", "creator"]
+        return member.status in ("administrator", "creator")
     except Exception:
         return False
 
-def parse_time_duration(time_str: str):
-    if not time_str:
-        return None, ""
-    match = re.match(r"^(\d+)([smhdwсчдн]?)$", time_str.lower())
-    if not match:
-        return None, ""
-    amount = int(match.group(1))
-    unit = match.group(2) or "m"
 
-    if unit in ["s", "с"]:
-        return timedelta(seconds=amount), f"{amount} сек."
-    elif unit in ["m", "м"]:
-        return timedelta(minutes=amount), f"{amount} мин."
-    elif unit in ["h", "ч"]:
-        return timedelta(hours=amount), f"{amount} ч."
-    elif unit in ["d", "д"]:
-        return timedelta(days=amount), f"{amount} дн."
-    elif unit in ["w", "н"]:
-        return timedelta(weeks=amount), f"{amount} нед."
-    return None, ""
+async def require_admin(message):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эту команду нужно использовать в группе.")
+        return False
+    if not message.from_user or not await is_admin(message.chat.id, message.from_user.id):
+        await message.reply("Эта команда доступна только администраторам группы.")
+        return False
+    return True
 
-async def resolve_target(message: types.Message):
-    if message.reply_to_message and message.reply_to_message.from_user:
-        u = message.reply_to_message.from_user
-        remember_user(u)
-        return u.id, u.full_name
 
-    if message.entities:
-        for entity in message.entities:
-            if entity.type == "text_mention" and entity.user:
-                u = entity.user
-                remember_user(u)
-                return u.id, u.full_name
+def increment_stat(chat_id, key, amount=1):
+    stats = settings_for(chat_id).setdefault("stats", {})
+    stats[key] = int(stats.get(key, 0)) + amount
+    save_json(SETTINGS_FILE, chat_settings)
 
-    args = message.text.split() if message.text else []
-    for arg in args[1:]:
-        clean = arg.lstrip("@").lower()
-        if clean.isdigit():
-            uid = int(clean)
-            return uid, f"ID:{uid}"
-        if clean in user_cache:
-            uid = user_cache[clean]
-            return uid, f"@{clean}"
 
-    return None, None
-
-def has_links(message: types.Message) -> bool:
-    all_entities = (message.entities or []) + (message.caption_entities or [])
-    for ent in all_entities:
-        if ent.type in ["url", "text_link"]:
-            return True
-
-    text_to_check = (message.text or "") + " " + (message.caption or "")
-    if text_to_check.strip() and LINK_REGEX.search(text_to_check):
+def is_link_message(message):
+    entities = (message.entities or []) + (message.caption_entities or [])
+    if any(entity.type in ("url", "text_link") for entity in entities):
         return True
+    return bool(LINK_REGEX.search((message.text or "") + " " + (message.caption or "")))
 
-    return False
 
-START_MESSAGE = (
-    "👋 <b>Привет! Я бот-модератор для групп и чатов.</b>\n\n"
-    "⚡ <b>Мои основные возможности:</b>\n"
-    "• <b>Защита от спама и рекламы:</b> мгновенное удаление ссылок (сайты, каналы, приглашения) и автоматический мут нарушителей.\n"
-    "• <b>Управление участниками:</b> бан, разбан, временный мут на заданный срок (минуты, часы, дни, недели) и досрочный размут.\n"
-    "• <b>Гибкость:</b> команды работают как ответом на сообщение, так и по @username или числовому ID, на русском и английском языках.\n\n"
-    "⚙️ <b>Необходимые права администратора:</b>\n"
-    "Для корректной работы добавьте бота в группу и выдайте ему следующие права:\n"
-    "✅ <b>Удаление сообщений</b> (Delete messages) — чтобы удалять спам и ссылки.\n"
-    "✅ <b>Блокировка / ограничение участников</b> (Ban / Restrict users) — чтобы бот мог банить и выдавать мут.\n\n"
-    "📖 Чтобы посмотреть полный список команд и правила их использования, отправьте: <b>/help</b> или <b>/помощь</b>"
-)
+def normalized_text(text):
+    text = (text or "").lower().strip()
+    text = re.sub(r"https?://\S+|t\.me/\S+", " link ", text)
+    text = re.sub(r"[^\wа-яё]+", " ", text, flags=re.IGNORECASE)
+    return " ".join(text.split())
 
-HELP_MESSAGE = (
-    "📋 <b>Список команд модерации:</b>\n\n"
-    "🔨 <b>Блокировка (Бан):</b>\n"
-    "• <code>/ban</code> или <code>/бан</code> — заблокировать пользователя (ответом на сообщение, по <code>@username</code> или ID).\n"
-    "• <code>/unban</code> или <code>/разбан</code> — снять блокировку с пользователя.\n\n"
-    "🔇 <b>Ограничение (Мут):</b>\n"
-    "• <code>/mute</code> или <code>/мут [время]</code> — замутить пользователя (ответом, по <code>@username</code> или ID).\n"
-    "  <i>Примеры времени:</i>\n"
-    "  - <code>/мут 30m</code> или <code>30м</code> — мут на 30 минут\n"
-    "  - <code>/мут 2h</code> или <code>2ч</code> — мут на 2 часа\n"
-    "  - <code>/мут 3d</code> или <code>3д</code> — мут на 3 дня\n"
-    "  - <code>/мут 1w</code> или <code>1н</code> — мут на 1 неделю\n"
-    "  - <code>/мут @username 2h</code>\n"
-    "  <i>(Если время не указано, мут выдаётся на 15 минут).</i>\n"
-    "• <code>/unmute</code> или <code>/размут</code> — досрочно снять мут с пользователя.\n\n"
-    "🔗 <b>Модерация ссылок:</b>\n"
-    "• <code>/declinelinks</code> или <code>/запретитьссылки</code> — включить авто-удаление ссылок и мут нарушителя на 15 минут.\n"
-    "• <code>/allowlinks</code> или <code>/разрешитьссылки</code> — разрешить участникам присылать ссылки.\n\n"
-    "ℹ️ <code>/start</code> или <code>/старт</code> — информация о боте и настройке прав (в личных сообщениях с ботом)."
-)
 
-# /start и /help работают ТОЛЬКО в личных сообщениях с ботом (private)
-@dp.message(F.chat.type == "private", Command("start", "старт"))
-async def cmd_start_private(message: types.Message):
-    await message.reply(START_MESSAGE, parse_mode="HTML")
+def is_caps_message(text):
+    letters = [char for char in (text or "") if char.isalpha()]
+    if len(letters) < 10:
+        return False
+    upper = sum(char.isupper() for char in letters)
+    return upper / len(letters) >= 0.70
 
-@dp.message(F.chat.type == "private", Command("help", "помощь"))
-async def cmd_help_private(message: types.Message):
-    await message.reply(HELP_MESSAGE, parse_mode="HTML")
 
-@dp.message(Command("declinelinks", "запретитьссылки"))
-async def cmd_decline_links(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    set_links_blocked(message.chat.id, True)
-    await message.reply("🛡️ Запрет ссылок включён! Любые ссылки от участников будут удаляться, а нарушители — отправляться в мут.")
+def similar_to_recent(chat_id, user_id, text):
+    now = time.monotonic()
+    normalized = normalized_text(text)
+    if not normalized:
+        return False
+    history = message_history[(chat_id, user_id)]
+    while history and now - history[0][0] > 15:
+        history.popleft()
+    matches = 0
+    for _, old_text in history:
+        ratio = SequenceMatcher(None, normalized, old_text).ratio()
+        if ratio >= 0.88:
+            matches += 1
+    history.append((now, normalized))
+    return matches >= 4  # пятое одинаковое/почти одинаковое сообщение за 15 секунд
 
-@dp.message(Command("allowlinks", "разрешитьссылки"))
-async def cmd_allow_links(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    set_links_blocked(message.chat.id, False)
-    await message.reply("🔓 Ссылки разрешены. Бот не будет удалять сообщения со ссылками.")
 
-@dp.message(Command("ban", "бан"))
-async def cmd_ban(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    user_id, name = await resolve_target(message)
-    if not user_id:
-        await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
-        return
-    try:
-        await bot.ban_chat_member(message.chat.id, user_id)
-        await message.reply(f"Пользователь {name} заблокирован.")
-    except Exception as e:
-        await message.reply(f"Ошибка при блокировке: {e}")
-
-@dp.message(Command("unban", "разбан"))
-async def cmd_unban(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    user_id, name = await resolve_target(message)
-    if not user_id:
-        await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
-        return
-    try:
-        await bot.unban_chat_member(message.chat.id, user_id, only_if_banned=True)
-        await message.reply(f"Пользователь {name} разблокирован.")
-    except Exception as e:
-        await message.reply(f"Ошибка при разбане: {e}")
-
-@dp.message(Command("mute", "мут"))
-async def cmd_mute(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    user_id, name = await resolve_target(message)
-    if not user_id:
-        await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
-        return
-
-    args = message.text.split() if message.text else []
-    duration_delta = timedelta(minutes=15)
-    duration_text = "15 мин."
-
-    for arg in args[1:]:
-        delta, txt = parse_time_duration(arg)
-        if delta:
-            duration_delta = delta
-            duration_text = txt
-            break
-
-    if duration_delta.total_seconds() < 30:
-        await message.reply("Минимальное время мута в Telegram — 30 секунд.")
-        return
-
-    until_date = datetime.now() + duration_delta
-    permissions = ChatPermissions(can_send_messages=False)
-    try:
-        await bot.restrict_chat_member(
-            chat_id=message.chat.id,
-            user_id=user_id,
-            permissions=permissions,
-            until_date=until_date
-        )
-        await message.reply(f"Пользователь {name} отправлен в мут на {duration_text}")
-    except Exception as e:
-        await message.reply(f"Ошибка при муте: {e}")
-
-@dp.message(Command("unmute", "размут"))
-async def cmd_unmute(message: types.Message):
-    if not await is_admin(message.chat.id, message.from_user.id):
-        return
-    user_id, name = await resolve_target(message)
-    if not user_id:
-        await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
-        return
-
-    permissions = ChatPermissions(
+def full_permissions():
+    return ChatPermissions(
         can_send_messages=True,
-        can_send_media_messages=True,
+        can_send_audios=True,
+        can_send_documents=True,
+        can_send_photos=True,
+        can_send_videos=True,
+        can_send_video_notes=True,
+        can_send_voice_notes=True,
+        can_send_polls=True,
         can_send_other_messages=True,
-        can_add_web_page_previews=True
+        can_add_web_page_previews=True,
     )
+
+
+def no_send_permissions():
+    return ChatPermissions(
+        can_send_messages=False,
+        can_send_audios=False,
+        can_send_documents=False,
+        can_send_photos=False,
+        can_send_videos=False,
+        can_send_video_notes=False,
+        can_send_voice_notes=False,
+        can_send_polls=False,
+        can_send_other_messages=False,
+        can_add_web_page_previews=False,
+    )
+
+
+async def apply_mute(chat_id, user_id, minutes=15):
+    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    await bot.restrict_chat_member(chat_id, user_id, permissions=no_send_permissions(), until_date=until)
+    increment_stat(chat_id, "mutes")
+
+
+async def send_verification(chat_id, user):
+    key = f"{chat_id}:{user.id}"
     try:
-        await bot.restrict_chat_member(chat_id=message.chat.id, user_id=user_id, permissions=permissions)
-        await message.reply(f"С пользователя {name} сняты ограничения.")
-    except Exception as e:
-        await message.reply(f"Ошибка при размуте: {e}")
+        await bot.restrict_chat_member(chat_id, user.id, permissions=no_send_permissions())
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить, что я не бот", callback_data=f"verify:{chat_id}:{user.id}")]
+        ])
+        sent = await bot.send_message(
+            chat_id,
+            f"👋 Добро пожаловать, {user.full_name}! Нажми кнопку подтверждения в течение 2 минут, иначе бот удалит тебя из чата.",
+            reply_markup=keyboard,
+        )
+        pending_verifications[key] = {"chat_id": chat_id, "user_id": user.id, "message_id": sent.message_id}
+        asyncio.create_task(verification_timeout(key))
+    except Exception as exc:
+        print(f"Ошибка проверки новичка {user.id} в {chat_id}: {exc}")
 
-@dp.message()
-async def handle_all_messages(message: types.Message):
-    remember_chat(message.chat)
-    if message.from_user:
-        remember_user(message.from_user)
-    if message.reply_to_message and message.reply_to_message.from_user:
-        remember_user(message.reply_to_message.from_user)
 
-    if message.chat.type == "private":
+async def verification_timeout(key):
+    await asyncio.sleep(120)
+    item = pending_verifications.pop(key, None)
+    if not item:
         return
+    try:
+        await bot.ban_chat_member(item["chat_id"], item["user_id"])
+        await bot.unban_chat_member(item["chat_id"], item["user_id"])
+        increment_stat(item["chat_id"], "verification_removed")
+        await bot.send_message(item["chat_id"], "⛔ Новый участник удалён: он не прошёл проверку за 2 минуты.")
+    except Exception as exc:
+        print(f"Не удалось удалить непроверенного участника: {exc}")
+    try:
+        await bot.delete_message(item["chat_id"], item["message_id"])
+    except Exception:
+        pass
 
-    # Админам разрешено всё
-    if await is_admin(message.chat.id, message.from_user.id):
+
+@dp.callback_query(F.data.startswith("verify:"))
+async def verify_callback(callback: types.CallbackQuery):
+    try:
+        _, chat_id_text, user_id_text = callback.data.split(":", 2)
+        chat_id, user_id = int(chat_id_text), int(user_id_text)
+    except (ValueError, AttributeError):
+        await callback.answer("Ошибка проверки.", show_alert=True)
         return
-
-    if not is_links_blocked(message.chat.id):
+    if not callback.from_user or callback.from_user.id != user_id:
+        await callback.answer("Эта кнопка предназначена другому участнику.", show_alert=True)
         return
-
-    if has_links(message):
-        user_name = message.from_user.first_name if message.from_user else "Участник"
-        user_id = message.from_user.id if message.from_user else None
-
+    key = f"{chat_id}:{user_id}"
+    if key not in pending_verifications:
+        await callback.answer("Время проверки истекло или проверка уже пройдена.", show_alert=True)
+        return
+    try:
+        await bot.restrict_chat_member(chat_id, user_id, permissions=full_permissions())
+        item = pending_verifications.pop(key)
+        increment_stat(chat_id, "verified_users")
         try:
-            await message.delete()
+            await bot.delete_message(chat_id, item["message_id"])
         except Exception:
             pass
+        await callback.answer("Проверка пройдена! Добро пожаловать.")
+        await bot.send_message(chat_id, f"✅ {callback.from_user.full_name} прошёл проверку.")
+    except Exception as exc:
+        await callback.answer("Не удалось снять ограничения. Проверь права бота.", show_alert=True)
+        print(f"Ошибка завершения проверки: {exc}")
 
-        muted = False
-        if user_id:
-            try:
-                until_date = datetime.now() + timedelta(minutes=15)
-                permissions = ChatPermissions(can_send_messages=False)
-                await bot.restrict_chat_member(
-                    chat_id=message.chat.id,
-                    user_id=user_id,
-                    permissions=permissions,
-                    until_date=until_date
-                )
-                muted = True
-            except Exception:
-                muted = False
 
-        if muted:
-            await message.answer(f"🚫 {user_name}, отправка ссылок запрещена! Вы получили мут на 15 минут.")
-        else:
-            await message.answer(f"🚫 {user_name}, отправка ссылок запрещена!")
+async def on_new_member(event: types.ChatMemberUpdated):
+    chat = event.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    if new_status not in ("member", "restricted") or old_status in ("member", "administrator", "creator", "restricted"):
+        return
+    user = event.new_chat_member.user
+    remember_chat(chat)
+    remember_user(user)
+    increment_stat(chat.id, "new_members")
+
+    now = time.monotonic()
+    joins = join_history[chat.id]
+    while joins and now - joins[0] > 20:
+        joins.popleft()
+    joins.append(now)
+    settings = settings_for(chat.id)
+    if settings.get("antiraid") and len(joins) >= 5:
+        raid_until[chat.id] = now + 600
+        if len(joins) == 5:
+            await bot.send_message(chat.id, "🚨 Обнаружен массовый вход участников! На 10 минут включена усиленная проверка новичков.")
+            increment_stat(chat.id, "antiraid_triggers")
+
+    need_verify = settings.get("verification") or (settings.get("antiraid") and now < raid_until[chat.id])
+    if need_verify:
+        await send_verification(chat.id, user)
+
+
+@dp.chat_member()
+async def chat_member_handler(event: types.ChatMemberUpdated):
+    await on_new_member(event)
 
 
 @dp.my_chat_member()
-async def track_bot_membership(event: types.ChatMemberUpdated):
+async def my_chat_member_handler(event: types.ChatMemberUpdated):
     if event.chat.type in ("group", "supergroup") and event.new_chat_member.status not in ("left", "kicked"):
         remember_chat(event.chat)
 
 
-async def handle_ping(request):
+async def resolve_target(message):
+    if message.reply_to_message and message.reply_to_message.from_user:
+        user = message.reply_to_message.from_user
+        remember_user(user)
+        return user.id, user.full_name
+    if message.entities:
+        for entity in message.entities:
+            if entity.type == "text_mention" and entity.user:
+                remember_user(entity.user)
+                return entity.user.id, entity.user.full_name
+    args = (message.text or "").split()
+    for arg in args[1:]:
+        clean = arg.lstrip("@").lower()
+        if clean.isdigit():
+            return int(clean), f"ID:{clean}"
+        if clean in user_cache:
+            return int(user_cache[clean]), f"@{clean}"
+    return None, None
+
+
+def parse_duration(value):
+    match = re.fullmatch(r"(\d+)([smhdwсчднм]?)", value.lower())
+    if not match:
+        return None, ""
+    amount = int(match.group(1))
+    unit = match.group(2) or "m"
+    units = {"s": ("seconds", "сек."), "с": ("seconds", "сек."),
+             "m": ("minutes", "мин."), "м": ("minutes", "мин."),
+             "h": ("hours", "ч."), "ч": ("hours", "ч."),
+             "d": ("days", "дн."), "д": ("days", "дн."),
+             "w": ("weeks", "нед."), "н": ("weeks", "нед.")}
+    if unit not in units:
+        return None, ""
+    key, label = units[unit]
+    return timedelta(**{key: amount}), f"{amount} {label}"
+
+
+async def command_start(message):
+    await message.reply(
+        "👋 Я бот-модератор. Добавь меня в группу и выдай права администратора: удаление сообщений, блокировка участников и ограничение участников.\n\n"
+        "Команды: /help — помощь, /rules — правила чата, /статистика — статистика."
+    )
+
+
+async def command_help(message):
+    await message.reply(
+        "📋 <b>Команды бота</b>\n\n"
+        "<b>Модерация:</b> /ban, /unban, /mute 15m, /unmute (можно ответом на сообщение).\n"
+        "<b>Ссылки:</b> /запретитьссылки, /разрешитьссылки.\n"
+        "<b>Анти-рейд:</b> /включитьантирейд или /onraid; /выключитьантирейд или /offraid.\n"
+        "<b>Анти-флуд:</b> /включитьантифлуд или /onflood; /выключитьантифлуд или /offflood.\n"
+        "<b>Анти-капс:</b> /включитькапс или /oncaps; /выключитькапс или /offcaps.\n"
+        "<b>Проверка новичков:</b> /включитьпроверку или /onverify; /выключитьпроверку или /offverify.\n"
+        "<b>Правила:</b> /правила или /rules — показать; /правила текст правил — установить.\n"
+        "<b>Статистика:</b> /статистика или /stats.\n\n"
+        "Для команд настройки нужны права администратора. Боту нужны права удаления сообщений, блокировки и ограничения участников.",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("start", "старт"))
+async def start_handler(message: types.Message):
+    await command_start(message)
+
+
+@dp.message(Command("help", "помощь"))
+async def help_handler(message: types.Message):
+    await command_help(message)
+
+
+async def toggle_handler(message, feature, enabled, title):
+    if not await require_admin(message):
+        return
+    update_setting(message.chat.id, feature, enabled)
+    state = "включена" if enabled else "выключена"
+    await message.reply(f"✅ Система «{title}» {state} в этом чате.")
+
+
+def register_toggle(names, feature, enabled, title):
+    async def handler(message: types.Message):
+        await toggle_handler(message, feature, enabled, title)
+    dp.message.register(handler, Command(*names))
+
+
+register_toggle(["включитьантирейд", "onraid"], "antiraid", True, "анти-рейд")
+register_toggle(["выключитьантирейд", "offraid"], "antiraid", False, "анти-рейд")
+register_toggle(["включитьантифлуд", "onflood"], "antiflood", True, "анти-флуд")
+register_toggle(["выключитьантифлуд", "offflood"], "antiflood", False, "анти-флуд")
+register_toggle(["включитькапс", "oncaps"], "anticaps", True, "капс-контроль")
+register_toggle(["выключитькапс", "offcaps"], "anticaps", False, "капс-контроль")
+register_toggle(["включитьпроверку", "onverify"], "verification", True, "проверка новичков")
+register_toggle(["выключитьпроверку", "offverify"], "verification", False, "проверка новичков")
+
+
+@dp.message(Command("rules", "правила"))
+async def rules_handler(message: types.Message):
+    remember_chat(message.chat)
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Команду /правила нужно использовать в группе.")
+        return
+    raw = (message.text or "").split(maxsplit=1)
+    if len(raw) > 1 and raw[1].strip():
+        if not await require_admin(message):
+            return
+        rules_text = raw[1].strip()
+        if len(rules_text) > 3500:
+            await message.reply("Правила слишком длинные. Максимум — 3500 символов.")
+            return
+        update_setting(message.chat.id, "rules", rules_text)
+        await message.reply("✅ Правила этого чата сохранены. Участники могут посмотреть их командой /правила или /rules.")
+    else:
+        rules_text = settings_for(message.chat.id).get("rules", DEFAULT_SETTINGS["rules"])
+        await message.reply(f"📜 <b>Правила чата</b>\n\n{html.escape(rules_text)}", parse_mode="HTML")
+
+
+@dp.message(Command("stats", "статистика"))
+async def stats_handler(message: types.Message):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Статистика доступна в группе.")
+        return
+    stats = settings_for(message.chat.id).get("stats", {})
+    await message.reply(
+        "📊 <b>Статистика этого чата</b>\n"
+        f"👥 Новых участников: {stats.get('new_members', 0)}\n"
+        f"🗑 Удалено сообщений: {stats.get('deletions', 0)}\n"
+        f"🔇 Мутов: {stats.get('mutes', 0)}\n"
+        f"⛔ Банoв: {stats.get('bans', 0)}\n"
+        f"🛡 Срабатываний анти-флуда: {stats.get('antiflood_triggers', 0)}\n"
+        f"🔠 Срабатываний анти-капса: {stats.get('anticaps_triggers', 0)}\n"
+        f"🔗 Срабатываний защиты ссылок: {stats.get('link_triggers', 0)}\n"
+        f"🚨 Срабатываний анти-рейда: {stats.get('antiraid_triggers', 0)}\n"
+        f"✅ Прошли проверку: {stats.get('verified_users', 0)}\n"
+        f"🚪 Удалено за непрохождение проверки: {stats.get('verification_removed', 0)}",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("declinelinks", "запретитьссылки"))
+async def decline_links_handler(message: types.Message):
+    if await require_admin(message):
+        update_setting(message.chat.id, "block_links", True)
+        await message.reply("🛡 Запрет ссылок включён.")
+
+
+@dp.message(Command("allowlinks", "разрешитьссылки"))
+async def allow_links_handler(message: types.Message):
+    if await require_admin(message):
+        update_setting(message.chat.id, "block_links", False)
+        await message.reply("🔓 Ссылки разрешены.")
+
+
+@dp.message(Command("ban", "бан"))
+async def ban_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    user_id, name = await resolve_target(message)
+    if not user_id:
+        await message.reply("Не удалось найти пользователя. Ответь командой на его сообщение или укажи его ID/@username (пользователь должен быть ранее замечен ботом).")
+        return
+    try:
+        await bot.ban_chat_member(message.chat.id, user_id)
+        increment_stat(message.chat.id, "bans")
+        await message.reply(f"⛔ Пользователь {name} заблокирован.")
+    except Exception as exc:
+        await message.reply(f"Не удалось заблокировать пользователя: {exc}")
+
+
+@dp.message(Command("unban", "разбан"))
+async def unban_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    user_id, name = await resolve_target(message)
+    if not user_id:
+        await message.reply("Укажи ID/@username пользователя или ответь на его сообщение.")
+        return
+    try:
+        await bot.unban_chat_member(message.chat.id, user_id, only_if_banned=True)
+        await message.reply(f"✅ Пользователь {name} разблокирован.")
+    except Exception as exc:
+        await message.reply(f"Не удалось разблокировать пользователя: {exc}")
+
+
+@dp.message(Command("mute", "мут"))
+async def mute_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    user_id, name = await resolve_target(message)
+    if not user_id:
+        await message.reply("Ответь на сообщение пользователя командой /мут 15m или укажи его ID/@username.")
+        return
+    duration = timedelta(minutes=15)
+    label = "15 мин."
+    for part in (message.text or "").split()[1:]:
+        parsed, parsed_label = parse_duration(part)
+        if parsed:
+            duration, label = parsed, parsed_label
+            break
+    if duration.total_seconds() < 30:
+        await message.reply("Минимальная длительность мута — 30 секунд.")
+        return
+    try:
+        await bot.restrict_chat_member(message.chat.id, user_id, permissions=no_send_permissions(), until_date=datetime.now(timezone.utc) + duration)
+        increment_stat(message.chat.id, "mutes")
+        await message.reply(f"🔇 Пользователь {name} отправлен в мут на {label}.")
+    except Exception as exc:
+        await message.reply(f"Не удалось выдать мут: {exc}")
+
+
+@dp.message(Command("unmute", "размут"))
+async def unmute_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    user_id, name = await resolve_target(message)
+    if not user_id:
+        await message.reply("Ответь на сообщение пользователя командой /размут или укажи его ID/@username.")
+        return
+    try:
+        await bot.restrict_chat_member(message.chat.id, user_id, permissions=full_permissions())
+        await message.reply(f"✅ С пользователя {name} снят мут.")
+    except Exception as exc:
+        await message.reply(f"Не удалось снять мут: {exc}")
+
+
+@dp.message()
+async def all_messages_handler(message: types.Message):
+    if message.chat.type not in ("group", "supergroup"):
+        return
+    remember_chat(message.chat)
+    remember_user(message.from_user)
+    if message.from_user and await is_admin(message.chat.id, message.from_user.id):
+        return
+    if not message.from_user or message.from_user.is_bot:
+        return
+    text = message.text or message.caption or ""
+    if text.startswith("/"):
+        return
+    settings = settings_for(message.chat.id)
+    user_id = message.from_user.id
+
+    if settings.get("block_links", True) and is_link_message(message):
+        try:
+            await message.delete()
+            increment_stat(message.chat.id, "deletions")
+        except Exception as exc:
+            print(f"Не удалось удалить ссылку: {exc}")
+        increment_stat(message.chat.id, "link_triggers")
+        try:
+            await apply_mute(message.chat.id, user_id, 15)
+            await message.answer(f"🚫 {message.from_user.full_name}, ссылки запрещены. Выдан мут на 15 минут.")
+        except Exception:
+            await message.answer("🚫 Ссылки запрещены. Бот не смог выдать мут — проверь его права администратора.")
+        return
+
+    if settings.get("antiflood", True) and text and similar_to_recent(message.chat.id, user_id, text):
+        try:
+            await message.delete()
+            increment_stat(message.chat.id, "deletions")
+        except Exception:
+            pass
+        increment_stat(message.chat.id, "antiflood_triggers")
+        try:
+            await apply_mute(message.chat.id, user_id, 5)
+            await message.answer(f"🔇 {message.from_user.full_name}, обнаружен флуд. Мут на 5 минут.")
+        except Exception:
+            await message.answer("⚠️ Обнаружен флуд, но бот не смог выдать мут. Проверь права.")
+        return
+
+    if settings.get("anticaps", True) and is_caps_message(text):
+        try:
+            await message.delete()
+            increment_stat(message.chat.id, "deletions")
+            increment_stat(message.chat.id, "anticaps_triggers")
+        except Exception as exc:
+            print(f"Не удалось удалить капс: {exc}")
+        return
+
+
+@dp.message()
+async def remember_other_messages(message: types.Message):
+    if message.chat.type in ("group", "supergroup"):
+        remember_chat(message.chat)
+        remember_user(message.from_user)
+
+
+async def notify_chats_about_restart():
+    notice = (
+        "🔄 <b>Бот запущен с обновлением!</b>\n\n"
+        "Добавлены системы анти-рейда, анти-флуда и капс-контроля, "
+        "проверка новых участников, статистика и настройка правил чата командами /правила и /rules.\n"
+        "Настройки каждой группы сохраняются отдельно."
+    )
+    sent = failed = 0
+    for chat_id in list(known_chats.keys()):
+        try:
+            await bot.send_message(int(chat_id), notice, parse_mode="HTML")
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            print(f"Не удалось отправить уведомление в чат {chat_id}: {exc}")
+    print(f"Уведомления: отправлено {sent}, ошибок {failed}.")
+
+
+async def ping(request):
     return web.Response(text="Bot is alive and running!")
+
 
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", handle_ping)
-    app.router.add_get("/healthz", handle_ping)
+    app.router.add_get("/", ping)
+    app.router.add_get("/healthz", ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port_env)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
+
 async def main():
-    global github_session
-    if not token_env:
-        raise ValueError("BOT_TOKEN не задан в Environment Variables на Render!")
-
-    if github_is_configured():
-        github_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
-        await restore_json_files_from_github()
-    else:
-        print("GitHub backup отключён: добавьте GH_TOKEN, GH_OWNER и GH_REPO в Render.")
-
     dp.message.outer_middleware(ChatTrackerMiddleware())
     await start_web_server()
-    print(f"Web server started on port {port_env}")
-    # Рассылка выполняется один раз при каждом запуске процесса.
+    print(f"Web server started on port {PORT}")
+    print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.")
     await notify_chats_about_restart()
-    try:
-        await dp.start_polling(bot)
-    finally:
-        # Пытаемся отправить оставшиеся изменения перед штатным завершением.
-        pending = [task for task in backup_tasks.values() if not task.done()]
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        if github_session:
-            await github_session.close()
-        await bot.session.close()
+    await dp.start_polling(bot)
+
+
+class ChatTrackerMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        chat = getattr(event, "chat", None)
+        if chat and chat.type in ("group", "supergroup"):
+            remember_chat(chat)
+        return await handler(event, data)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
