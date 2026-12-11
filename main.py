@@ -161,9 +161,33 @@ def is_caps_message(text):
     return upper / len(letters) >= 0.70
 
 
-def similar_to_recent(chat_id, user_id, text):
+def flood_content_key(message: types.Message):
+    """Возвращает содержимое для анти-флуда: текст, стикер или повторяемое медиа."""
+    text = message.text or message.caption or ""
+    if text.strip():
+        return "text:" + normalized_text(text)
+
+    # Стикеры: одинаковые стикеры имеют один file_unique_id.
+    if message.sticker:
+        return "sticker:" + message.sticker.file_unique_id
+
+    # Повторяющиеся медиафайлы. Уникальный ID одинакового файла стабилен.
+    for field in ("animation", "video", "video_note", "voice", "audio", "document"):
+        media = getattr(message, field, None)
+        if media:
+            return field + ":" + media.file_unique_id
+
+    # Для фото Telegram может присылать несколько размеров одного изображения.
+    if message.photo:
+        return "photo:" + message.photo[-1].file_unique_id
+
+    # Остальные типы сообщений без текстового содержимого не сравниваем.
+    return None
+
+
+def similar_to_recent(chat_id, user_id, content_key):
     now = time.monotonic()
-    normalized = normalized_text(text)
+    normalized = content_key
     if not normalized:
         return False
     history = message_history[(chat_id, user_id)]
@@ -574,7 +598,8 @@ async def all_messages_handler(message: types.Message):
             await message.answer("🚫 Ссылки запрещены. Бот не смог выдать мут — проверь его права администратора.")
         return
 
-    if settings.get("antiflood", True) and text and similar_to_recent(message.chat.id, user_id, text):
+    flood_key = flood_content_key(message)
+    if settings.get("antiflood", True) and flood_key and similar_to_recent(message.chat.id, user_id, flood_key):
         try:
             await message.delete()
             increment_stat(message.chat.id, "deletions")
