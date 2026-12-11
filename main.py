@@ -138,19 +138,29 @@ def is_link_message(message):
 
 
 def normalized_text(text):
-    """Нормализует текст для анти-флуда, включая сообщения из одних символов."""
+    """Нормализует текст, повторяющиеся буквы, символы и emoji для анти-флуда."""
     text = (text or "").lower().strip()
     text = re.sub(r"https?://\S+|t\.me/\S+", " link ", text)
+    text = re.sub(r"\s+", " ", text)
 
-    # Основной вариант: сравниваем слова, игнорируя пунктуацию и лишние пробелы.
+    # Схлопываем длинные серии: "аааааа", "!!!!!!", "😂😂😂😂".
+    # Две копии оставляем, чтобы не терять смысл обычных слов.
+    text = re.sub(r"(.)\1{2,}", r"\1\1", text, flags=re.DOTALL)
+
+    # Обычный текст сравниваем без пунктуации.
     words = re.sub(r"[^\wа-яё]+", " ", text, flags=re.IGNORECASE)
     words = " ".join(words.split())
     if words:
-        return words
+        return "words:" + words
 
-    # Если сообщение состоит только из точек, скобок, эмодзи и других знаков,
-    # не превращаем его в пустую строку — такие сообщения тоже могут быть флудом.
-    return re.sub(r"\s+", "", text)
+    # Сообщения только из знаков препинания считаем одним классом флуда:
+    # например, ".", "........" и "!!!!!!".
+    compact = re.sub(r"\s+", "", text)
+    if compact and all(not char.isalnum() and not char.isspace() and not (ord(char) > 0x1F000) for char in compact):
+        return "punctuation-only"
+
+    # Emoji-only сообщения сохраняют сами emoji, но повторения уже схлопнуты.
+    return "symbols:" + compact
 
 
 def is_caps_message(text):
@@ -181,7 +191,24 @@ def flood_content_key(message: types.Message):
     if message.photo:
         return "photo:" + message.photo[-1].file_unique_id
 
-    # Остальные типы сообщений без текстового содержимого не сравниваем.
+    # Прочие повторяемые типы сообщений, у которых Telegram отдаёт file_unique_id.
+    for field in ("sticker", "video", "animation", "voice", "audio", "document"):
+        media = getattr(message, field, None)
+        if media:
+            return field + ":" + media.file_unique_id
+
+    # Сообщения с геолокацией/контактом тоже учитываем по содержимому.
+    if message.location:
+        loc = message.location
+        return f"location:{loc.latitude:.5f}:{loc.longitude:.5f}"
+    if message.venue:
+        loc = message.venue.location
+        return f"venue:{loc.latitude:.5f}:{loc.longitude:.5f}:{message.venue.title}"
+    if message.contact:
+        contact = message.contact
+        return f"contact:{contact.phone_number}:{contact.first_name}"
+
+    # Остальные типы сообщений без стабильного идентификатора не сравниваем.
     return None
 
 
@@ -195,8 +222,14 @@ def similar_to_recent(chat_id, user_id, content_key):
         history.popleft()
     matches = 0
     for _, old_text in history:
+        if normalized == old_text:
+            matches += 1
+            continue
+        # Не сравниваем разные виды контента (например, стикер и текст).
+        if normalized.split(":", 1)[0] != old_text.split(":", 1)[0]:
+            continue
         ratio = SequenceMatcher(None, normalized, old_text).ratio()
-        if ratio >= 0.88:
+        if ratio >= 0.78:
             matches += 1
     history.append((now, normalized))
     return matches >= 4  # пятое одинаковое/почти одинаковое сообщение за 15 секунд
