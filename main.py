@@ -138,10 +138,19 @@ def is_link_message(message):
 
 
 def normalized_text(text):
+    """Нормализует текст для анти-флуда, включая сообщения из одних символов."""
     text = (text or "").lower().strip()
     text = re.sub(r"https?://\S+|t\.me/\S+", " link ", text)
-    text = re.sub(r"[^\wа-яё]+", " ", text, flags=re.IGNORECASE)
-    return " ".join(text.split())
+
+    # Основной вариант: сравниваем слова, игнорируя пунктуацию и лишние пробелы.
+    words = re.sub(r"[^\wа-яё]+", " ", text, flags=re.IGNORECASE)
+    words = " ".join(words.split())
+    if words:
+        return words
+
+    # Если сообщение состоит только из точек, скобок, эмодзи и других знаков,
+    # не превращаем его в пустую строку — такие сообщения тоже могут быть флудом.
+    return re.sub(r"\s+", "", text)
 
 
 def is_caps_message(text):
