@@ -22,6 +22,7 @@ LINK_REGEX = re.compile(
 
 USERS_CACHE_FILE = "users_cache.json"
 SETTINGS_FILE = "chat_settings.json"
+ADMIN_MUTES_FILE = "admin_mutes.json"
 
 def load_json(filename):
     if os.path.exists(filename):
@@ -42,6 +43,8 @@ def save_json(filename, data):
 user_cache = load_json(USERS_CACHE_FILE)
 # settings: { str(chat_id): {"block_links": True} }
 chat_settings = load_json(SETTINGS_FILE)
+# Виртуальные муты администраторов: ключ "chat_id:user_id", значение — Unix timestamp окончания.
+admin_mutes = load_json(ADMIN_MUTES_FILE)
 
 def is_links_blocked(chat_id: int) -> bool:
     cid = str(chat_id)
@@ -67,12 +70,47 @@ def remember_user(user: types.User):
     if changed:
         save_json(USERS_CACHE_FILE, user_cache)
 
-async def is_admin(chat_id: int, user_id: int) -> bool:
+async def get_member_status(chat_id: int, user_id: int):
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return member.status in ["administrator", "creator"]
+        return member.status
     except Exception:
+        return None
+
+async def is_admin(chat_id: int, user_id: int) -> bool:
+    # Замученный администратор не может выполнять команды модерации до размутa.
+    if is_admin_muted(chat_id, user_id):
         return False
+    return await get_member_status(chat_id, user_id) in ["administrator", "creator"]
+
+def admin_mute_key(chat_id: int, user_id: int) -> str:
+    return f"{chat_id}:{user_id}"
+
+def set_admin_mute(chat_id: int, user_id: int, until_date: datetime):
+    admin_mutes[admin_mute_key(chat_id, user_id)] = until_date.timestamp()
+    save_json(ADMIN_MUTES_FILE, admin_mutes)
+
+def clear_admin_mute(chat_id: int, user_id: int) -> bool:
+    key = admin_mute_key(chat_id, user_id)
+    existed = key in admin_mutes
+    admin_mutes.pop(key, None)
+    if existed:
+        save_json(ADMIN_MUTES_FILE, admin_mutes)
+    return existed
+
+def is_admin_muted(chat_id: int, user_id: int) -> bool:
+    key = admin_mute_key(chat_id, user_id)
+    expires_at = admin_mutes.get(key)
+    if expires_at is None:
+        return False
+    try:
+        if float(expires_at) > datetime.now().timestamp():
+            return True
+    except (TypeError, ValueError):
+        pass
+    admin_mutes.pop(key, None)
+    save_json(ADMIN_MUTES_FILE, admin_mutes)
+    return False
 
 def parse_time_duration(time_str: str):
     if not time_str:
@@ -159,6 +197,7 @@ HELP_MESSAGE = (
     "  - <code>/мут 1w</code> или <code>1н</code> — мут на 1 неделю\n"
     "  - <code>/мут @username 2h</code>\n"
     "  <i>(Если время не указано, мут выдаётся на 15 минут).</i>\n"
+    "  Мут администратора работает через удаление его сообщений на время мута.\n"
     "• <code>/unmute</code> или <code>/размут</code> — досрочно снять мут с пользователя.\n\n"
     "🔗 <b>Модерация ссылок:</b>\n"
     "• <code>/declinelinks</code> или <code>/запретитьссылки</code> — включить авто-удаление ссылок и мут нарушителя на 15 минут.\n"
@@ -196,6 +235,10 @@ async def cmd_ban(message: types.Message):
     user_id, name = await resolve_target(message)
     if not user_id:
         await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
+        return
+    target_status = await get_member_status(message.chat.id, user_id)
+    if target_status in ["administrator", "creator"]:
+        await message.reply("⛔ Нельзя заблокировать администратора или создателя чата.")
         return
     try:
         await bot.ban_chat_member(message.chat.id, user_id)
@@ -242,6 +285,22 @@ async def cmd_mute(message: types.Message):
         return
 
     until_date = datetime.now() + duration_delta
+    target_status = await get_member_status(message.chat.id, user_id)
+
+    if target_status == "creator":
+        await message.reply("⛔ Создателя чата замутить нельзя.")
+        return
+
+    if target_status == "administrator":
+        # Telegram не применяет обычный restrict_chat_member к администраторам.
+        # Для них используем виртуальный мут: сообщения будут удаляться обработчиком.
+        set_admin_mute(message.chat.id, user_id, until_date)
+        await message.reply(
+            f"🔇 Администратор {name} отправлен в мут на {duration_text}. "
+            "Пока действует мут, бот будет удалять его сообщения."
+        )
+        return
+
     permissions = ChatPermissions(can_send_messages=False)
     try:
         await bot.restrict_chat_member(
@@ -261,6 +320,14 @@ async def cmd_unmute(message: types.Message):
     user_id, name = await resolve_target(message)
     if not user_id:
         await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
+        return
+
+    target_status = await get_member_status(message.chat.id, user_id)
+    if clear_admin_mute(message.chat.id, user_id):
+        await message.reply(f"🔊 С администратора {name} снят мут.")
+        return
+    if target_status == "creator":
+        await message.reply("Создатель чата не находится под мутом этого бота.")
         return
 
     permissions = ChatPermissions(
@@ -285,8 +352,17 @@ async def handle_all_messages(message: types.Message):
     if message.chat.type == "private":
         return
 
-    # Админам разрешено всё
-    if await is_admin(message.chat.id, message.from_user.id):
+    # Виртуальный мут администраторов проверяется ДО исключения для админов.
+    # Пока мут действует, сообщения замученного администратора удаляются.
+    if message.from_user and is_admin_muted(message.chat.id, message.from_user.id):
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        return
+
+    # Админам разрешено всё, если на них не наложен виртуальный мут.
+    if message.from_user and await is_admin(message.chat.id, message.from_user.id):
         return
 
     if not is_links_blocked(message.chat.id):
