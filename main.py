@@ -2,11 +2,14 @@ import os
 import re
 import json
 import asyncio
+import base64
 from datetime import datetime, timedelta
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import ChatPermissions
+from aiogram import BaseMiddleware
 
 token_env = os.environ.get("BOT_TOKEN")
 port_env = int(os.environ.get("PORT", 10000))
@@ -22,7 +25,18 @@ LINK_REGEX = re.compile(
 
 USERS_CACHE_FILE = "users_cache.json"
 SETTINGS_FILE = "chat_settings.json"
-ADMIN_MUTES_FILE = "admin_mutes.json"
+CHATS_FILE = "known_chats.json"
+
+# GitHub используется как удалённое хранилище резервных копий JSON.
+# Секретный токен читается только из Environment Variables Render.
+GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
+GH_OWNER = os.environ.get("GH_OWNER", "").strip()
+GH_REPO = os.environ.get("GH_REPO", "").strip()
+GH_BRANCH = os.environ.get("GH_BRANCH", "main").strip() or "main"
+GH_API = "https://api.github.com"
+GH_DATA_FILES = (USERS_CACHE_FILE, SETTINGS_FILE, CHATS_FILE)
+github_session = None
+backup_tasks = {}
 
 def load_json(filename):
     if os.path.exists(filename):
@@ -37,14 +51,176 @@ def save_json(filename, data):
     try:
         with open(filename, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
+        schedule_github_backup(filename)
+    except Exception as exc:
+        print(f"Не удалось сохранить {filename}: {exc}")
+
+
+def github_is_configured():
+    return bool(GH_TOKEN and GH_OWNER and GH_REPO)
+
+
+def schedule_github_backup(filename):
+    """Планирует отправку изменённого JSON в GitHub с небольшой задержкой."""
+    if filename not in GH_DATA_FILES or not github_is_configured():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    previous = backup_tasks.get(filename)
+    if previous and not previous.done():
+        previous.cancel()
+    backup_tasks[filename] = loop.create_task(delayed_github_backup(filename))
+
+
+async def delayed_github_backup(filename):
+    try:
+        # Объединяем частые изменения одного файла в одну отправку.
+        await asyncio.sleep(2)
+        await upload_json_to_github(filename)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"Резервная копия {filename} в GitHub не обновлена: {exc}")
+
+
+async def github_request(method, path, **kwargs):
+    if not github_session:
+        raise RuntimeError("GitHub-сессия ещё не запущена")
+    url = f"{GH_API}{path}"
+    headers = {
+        "Authorization": f"Bearer {GH_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if "headers" in kwargs:
+        headers.update(kwargs.pop("headers"))
+    async with github_session.request(method, url, headers=headers, **kwargs) as response:
+        body = await response.text()
+        if response.status >= 400 and response.status != 404:
+            # Не выводим заголовки авторизации или сам токен в журнал.
+            raise RuntimeError(f"GitHub API вернул HTTP {response.status}: {body[:300]}")
+        if response.status == 404:
+            return 404, None
+        try:
+            return response.status, json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            raise RuntimeError("GitHub API вернул некорректный JSON")
+
+
+async def download_json_from_github(filename):
+    path = f"/repos/{GH_OWNER}/{GH_REPO}/contents/data/{filename}?ref={GH_BRANCH}"
+    status, result = await github_request("GET", path)
+    if status == 404:
+        return False
+    if not isinstance(result, dict) or "content" not in result:
+        raise RuntimeError(f"В GitHub не найдено содержимое файла {filename}")
+    encoded = result["content"].replace("\n", "")
+    raw = base64.b64decode(encoded)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Файл {filename} должен содержать JSON-объект")
+    with open(filename, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    return True
+
+
+async def upload_json_to_github(filename):
+    if not github_is_configured():
+        return
+    with open(filename, "rb") as f:
+        raw = f.read()
+    # Проверяем, что локальный файл содержит корректный JSON перед отправкой.
+    json.loads(raw.decode("utf-8"))
+    encoded = base64.b64encode(raw).decode("ascii")
+    path = f"/repos/{GH_OWNER}/{GH_REPO}/contents/data/{filename}"
+    status, current = await github_request("GET", path + f"?ref={GH_BRANCH}")
+    payload = {
+        "message": f"Backup {filename}",
+        "content": encoded,
+        "branch": GH_BRANCH,
+    }
+    if status == 200 and isinstance(current, dict) and current.get("sha"):
+        payload["sha"] = current["sha"]
+    await github_request("PUT", path, json=payload)
+    print(f"Резервная копия {filename} сохранена в GitHub.")
+
+
+async def restore_json_files_from_github():
+    """Восстанавливает удалённые копии до начала обработки сообщений."""
+    if not github_is_configured():
+        print("GitHub backup не настроен: проверьте GH_TOKEN, GH_OWNER и GH_REPO.")
+        return
+
+    targets = {
+        USERS_CACHE_FILE: user_cache,
+        SETTINGS_FILE: chat_settings,
+        CHATS_FILE: known_chats,
+    }
+    for filename, target in targets.items():
+        try:
+            restored = await download_json_from_github(filename)
+            if restored:
+                loaded = load_json(filename)
+                target.clear()
+                target.update(loaded)
+                print(f"{filename} восстановлен из GitHub.")
+            else:
+                # При первом запуске создаём удалённую копию локального файла.
+                await upload_json_to_github(filename)
+        except Exception as exc:
+            # При временной ошибке GitHub бот продолжит работу с локальными файлами.
+            print(f"Не удалось восстановить {filename} из GitHub: {exc}")
 
 user_cache = load_json(USERS_CACHE_FILE)
 # settings: { str(chat_id): {"block_links": True} }
 chat_settings = load_json(SETTINGS_FILE)
-# Виртуальные муты администраторов: ключ "chat_id:user_id", значение — Unix timestamp окончания.
-admin_mutes = load_json(ADMIN_MUTES_FILE)
+known_chats = load_json(CHATS_FILE)
+
+
+class ChatTrackerMiddleware(BaseMiddleware):
+    """Сохраняет группы, в которых бот получает сообщения."""
+    async def __call__(self, handler, event, data):
+        chat = getattr(event, "chat", None)
+        if chat and chat.type in ("group", "supergroup"):
+            cid = str(chat.id)
+            entry = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
+            if known_chats.get(cid) != entry:
+                known_chats[cid] = entry
+                save_json(CHATS_FILE, known_chats)
+        return await handler(event, data)
+
+
+def remember_chat(chat: types.Chat):
+    if not chat or chat.type not in ("group", "supergroup"):
+        return
+    cid = str(chat.id)
+    known_chats[cid] = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
+    save_json(CHATS_FILE, known_chats)
+
+
+async def notify_chats_about_restart():
+    """Отправляет список изменений во все ранее сохранённые группы."""
+    text = (
+        "🔄 <b>Бот перезапущен после обновления!</b>\n\n"
+        "<b>Что изменилось:</b>\n"
+        "• Обновлена система модерации ссылок и рекламы.\n"
+        "• Доступны команды блокировки и разблокировки участников.\n"
+        "• Доступны временный мут и досрочное снятие ограничений.\n"
+        "• Команды управления доступны администраторам чата.\n\n"
+        "🤖 Бот снова работает. Спасибо, что используете его!"
+    )
+    sent = failed = 0
+    for cid, info in list(known_chats.items()):
+        try:
+            await bot.send_message(int(info.get("id", cid)), text, parse_mode="HTML")
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            print(f"Не удалось отправить уведомление в чат {cid}: {exc}")
+    print(f"Уведомления после обновления: отправлено {sent}, ошибок {failed}.")
 
 def is_links_blocked(chat_id: int) -> bool:
     cid = str(chat_id)
@@ -70,47 +246,12 @@ def remember_user(user: types.User):
     if changed:
         save_json(USERS_CACHE_FILE, user_cache)
 
-async def get_member_status(chat_id: int, user_id: int):
+async def is_admin(chat_id: int, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id, user_id)
-        return member.status
+        return member.status in ["administrator", "creator"]
     except Exception:
-        return None
-
-async def is_admin(chat_id: int, user_id: int) -> bool:
-    # Замученный администратор не может выполнять команды модерации до размутa.
-    if is_admin_muted(chat_id, user_id):
         return False
-    return await get_member_status(chat_id, user_id) in ["administrator", "creator"]
-
-def admin_mute_key(chat_id: int, user_id: int) -> str:
-    return f"{chat_id}:{user_id}"
-
-def set_admin_mute(chat_id: int, user_id: int, until_date: datetime):
-    admin_mutes[admin_mute_key(chat_id, user_id)] = until_date.timestamp()
-    save_json(ADMIN_MUTES_FILE, admin_mutes)
-
-def clear_admin_mute(chat_id: int, user_id: int) -> bool:
-    key = admin_mute_key(chat_id, user_id)
-    existed = key in admin_mutes
-    admin_mutes.pop(key, None)
-    if existed:
-        save_json(ADMIN_MUTES_FILE, admin_mutes)
-    return existed
-
-def is_admin_muted(chat_id: int, user_id: int) -> bool:
-    key = admin_mute_key(chat_id, user_id)
-    expires_at = admin_mutes.get(key)
-    if expires_at is None:
-        return False
-    try:
-        if float(expires_at) > datetime.now().timestamp():
-            return True
-    except (TypeError, ValueError):
-        pass
-    admin_mutes.pop(key, None)
-    save_json(ADMIN_MUTES_FILE, admin_mutes)
-    return False
 
 def parse_time_duration(time_str: str):
     if not time_str:
@@ -197,7 +338,6 @@ HELP_MESSAGE = (
     "  - <code>/мут 1w</code> или <code>1н</code> — мут на 1 неделю\n"
     "  - <code>/мут @username 2h</code>\n"
     "  <i>(Если время не указано, мут выдаётся на 15 минут).</i>\n"
-    "  Мут администратора работает через удаление его сообщений на время мута.\n"
     "• <code>/unmute</code> или <code>/размут</code> — досрочно снять мут с пользователя.\n\n"
     "🔗 <b>Модерация ссылок:</b>\n"
     "• <code>/declinelinks</code> или <code>/запретитьссылки</code> — включить авто-удаление ссылок и мут нарушителя на 15 минут.\n"
@@ -235,10 +375,6 @@ async def cmd_ban(message: types.Message):
     user_id, name = await resolve_target(message)
     if not user_id:
         await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
-        return
-    target_status = await get_member_status(message.chat.id, user_id)
-    if target_status in ["administrator", "creator"]:
-        await message.reply("⛔ Нельзя заблокировать администратора или создателя чата.")
         return
     try:
         await bot.ban_chat_member(message.chat.id, user_id)
@@ -285,22 +421,6 @@ async def cmd_mute(message: types.Message):
         return
 
     until_date = datetime.now() + duration_delta
-    target_status = await get_member_status(message.chat.id, user_id)
-
-    if target_status == "creator":
-        await message.reply("⛔ Создателя чата замутить нельзя.")
-        return
-
-    if target_status == "administrator":
-        # Telegram не применяет обычный restrict_chat_member к администраторам.
-        # Для них используем виртуальный мут: сообщения будут удаляться обработчиком.
-        set_admin_mute(message.chat.id, user_id, until_date)
-        await message.reply(
-            f"🔇 Администратор {name} отправлен в мут на {duration_text}. "
-            "Пока действует мут, бот будет удалять его сообщения."
-        )
-        return
-
     permissions = ChatPermissions(can_send_messages=False)
     try:
         await bot.restrict_chat_member(
@@ -322,14 +442,6 @@ async def cmd_unmute(message: types.Message):
         await message.reply("Не удалось найти пользователя. Подожди пока он напишет в чат или ответь на его сообщение.")
         return
 
-    target_status = await get_member_status(message.chat.id, user_id)
-    if clear_admin_mute(message.chat.id, user_id):
-        await message.reply(f"🔊 С администратора {name} снят мут.")
-        return
-    if target_status == "creator":
-        await message.reply("Создатель чата не находится под мутом этого бота.")
-        return
-
     permissions = ChatPermissions(
         can_send_messages=True,
         can_send_media_messages=True,
@@ -344,6 +456,7 @@ async def cmd_unmute(message: types.Message):
 
 @dp.message()
 async def handle_all_messages(message: types.Message):
+    remember_chat(message.chat)
     if message.from_user:
         remember_user(message.from_user)
     if message.reply_to_message and message.reply_to_message.from_user:
@@ -352,17 +465,8 @@ async def handle_all_messages(message: types.Message):
     if message.chat.type == "private":
         return
 
-    # Виртуальный мут администраторов проверяется ДО исключения для админов.
-    # Пока мут действует, сообщения замученного администратора удаляются.
-    if message.from_user and is_admin_muted(message.chat.id, message.from_user.id):
-        try:
-            await message.delete()
-        except Exception:
-            pass
-        return
-
-    # Админам разрешено всё, если на них не наложен виртуальный мут.
-    if message.from_user and await is_admin(message.chat.id, message.from_user.id):
+    # Админам разрешено всё
+    if await is_admin(message.chat.id, message.from_user.id):
         return
 
     if not is_links_blocked(message.chat.id):
@@ -397,6 +501,13 @@ async def handle_all_messages(message: types.Message):
         else:
             await message.answer(f"🚫 {user_name}, отправка ссылок запрещена!")
 
+
+@dp.my_chat_member()
+async def track_bot_membership(event: types.ChatMemberUpdated):
+    if event.chat.type in ("group", "supergroup") and event.new_chat_member.status not in ("left", "kicked"):
+        remember_chat(event.chat)
+
+
 async def handle_ping(request):
     return web.Response(text="Bot is alive and running!")
 
@@ -410,11 +521,31 @@ async def start_web_server():
     await site.start()
 
 async def main():
+    global github_session
     if not token_env:
         raise ValueError("BOT_TOKEN не задан в Environment Variables на Render!")
+
+    if github_is_configured():
+        github_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        await restore_json_files_from_github()
+    else:
+        print("GitHub backup отключён: добавьте GH_TOKEN, GH_OWNER и GH_REPO в Render.")
+
+    dp.message.outer_middleware(ChatTrackerMiddleware())
     await start_web_server()
     print(f"Web server started on port {port_env}")
-    await dp.start_polling(bot)
+    # Рассылка выполняется один раз при каждом запуске процесса.
+    await notify_chats_about_restart()
+    try:
+        await dp.start_polling(bot)
+    finally:
+        # Пытаемся отправить оставшиеся изменения перед штатным завершением.
+        pending = [task for task in backup_tasks.values() if not task.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if github_session:
+            await github_session.close()
+        await bot.session.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
