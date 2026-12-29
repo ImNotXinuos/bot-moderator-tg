@@ -119,6 +119,7 @@ DEFAULT_SETTINGS = {
 # Временные данные в памяти процесса.
 message_history = defaultdict(lambda: deque(maxlen=30))
 short_message_history = defaultdict(lambda: deque(maxlen=20))
+message_burst_history = defaultdict(lambda: deque(maxlen=30))
 join_history = defaultdict(lambda: deque(maxlen=30))
 raid_until = defaultdict(float)
 pending_verifications = {}
@@ -286,6 +287,16 @@ def is_short_message_flood(chat_id, user_id, text):
         history.popleft()
     history.append(now)
     return len(history) >= 5  # 5 short messages within 10 seconds
+
+
+def is_message_burst(chat_id, user_id):
+    """Detect rapid message spam regardless of whether message texts are identical."""
+    now = time.monotonic()
+    history = message_burst_history[(chat_id, user_id)]
+    while history and now - history[0] > 8:
+        history.popleft()
+    history.append(now)
+    return len(history) >= 7  # 7 messages of any content within 8 seconds
 
 
 def similar_to_recent(chat_id, user_id, content_key):
@@ -1562,12 +1573,14 @@ async def all_messages_handler(message: types.Message):
     if settings.get("antiflood", True):
         flood_key = flood_content_key(message)
         short_flood = is_short_message_flood(message.chat.id, user_id, text)
+        burst_flood = is_message_burst(message.chat.id, user_id)
         repeated_flood = bool(flood_key and similar_to_recent(message.chat.id, user_id, flood_key))
     else:
         short_flood = False
+        burst_flood = False
         repeated_flood = False
 
-    if short_flood or repeated_flood:
+    if short_flood or burst_flood or repeated_flood:
         try:
             await message.delete()
             increment_stat(message.chat.id, "deletions")
@@ -1576,7 +1589,7 @@ async def all_messages_handler(message: types.Message):
         increment_stat(message.chat.id, "antiflood_triggers")
         print(
             f"[AntiFlood] Triggered: chat={message.chat.id}, user={user_id}, "
-            f"reason={'short-message burst' if short_flood else 'repeated content'}",
+            f"reason={'short-message burst' if short_flood else 'message-rate burst' if burst_flood else 'repeated content'}",
             flush=True,
         )
         try:
