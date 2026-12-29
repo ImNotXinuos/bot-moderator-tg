@@ -106,7 +106,7 @@ DEFAULT_SETTINGS = {
     "verification": False,
     "antiscam": True,
     "antiphishing": True,
-    "antimalware": False,
+    "antimalware": True,
     "antqr": True,
     "reentry_protection": True,
     "context_moderation": True,
@@ -1534,28 +1534,46 @@ async def all_messages_handler(message: types.Message):
             await message.answer("🚨 QR-код содержит ссылку, похожую на фишинговую. Изображение удалено.")
             return
 
-    if settings.get("antimalware", False) and message.document:
-        print(f"[VirusTotal] Document received: chat={message.chat.id}, user={user_id}, file={message.document.file_name}, size={message.document.file_size}", flush=True)
-        scan = await scan_file_with_virustotal(message.document.file_id, message.document.file_name)
-        if isinstance(scan, dict) and (scan["malicious"] > 0 or scan["suspicious"] > 0):
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            increment_stat(message.chat.id, "malware_triggers")
-            change_reputation(message.chat.id, user_id, -10, "malware_file")
-            await message.answer("🦠 Файл получил опасные оценки антивирусных движков и удалён.")
-            return
-        if scan == "not_configured":
-            print("[VirusTotal] Scan skipped: VIRUSTOTAL_API_KEY is empty.", flush=True)
-            admin_report(message.chat.id, "⚠️ Антивирус включён, но не задан VIRUSTOTAL_API_KEY.")
-        elif scan == "too_large":
-            admin_report(message.chat.id, f"⚠️ Файл {message.document.file_name or ''} не проверен: превышен лимит 32 МБ.")
-        elif scan == "pending":
-            admin_report(message.chat.id, f"⚠️ VirusTotal не успел завершить проверку файла {message.document.file_name or ''}. Файл не подтверждён как безопасный.")
-        elif isinstance(scan, str) and scan.startswith("error"):
-            admin_report(message.chat.id, f"⚠️ Не удалось проверить файл {message.document.file_name or ''}: {scan}.")
-
+    if message.document:
+        malware_enabled = bool(settings.get("antimalware", False))
+        print(
+            f"[VirusTotal] Document received: chat={message.chat.id}, user={user_id}, "
+            f"file={message.document.file_name}, size={message.document.file_size}, enabled={malware_enabled}",
+            flush=True,
+        )
+        if malware_enabled:
+            scan = await scan_file_with_virustotal(message.document.file_id, message.document.file_name)
+            if isinstance(scan, dict):
+                if scan["malicious"] > 0 or scan["suspicious"] > 0:
+                    try:
+                        await message.delete()
+                    except Exception as exc:
+                        print(f"[VirusTotal] Could not delete flagged file: {exc}", flush=True)
+                    increment_stat(message.chat.id, "malware_triggers")
+                    change_reputation(message.chat.id, user_id, -10, "malware_file")
+                    await message.answer(
+                        f"🦠 VirusTotal обнаружил угрозы в файле "
+                        f"(опасных оценок: {scan['malicious']}, подозрительных: {scan['suspicious']}). Файл удалён."
+                    )
+                else:
+                    await message.reply(
+                        "✅ Проверка VirusTotal завершена: на данный момент вредоносных и подозрительных "
+                        "оценок не обнаружено. Это не гарантирует абсолютную безопасность файла."
+                    )
+                return
+            if scan == "not_configured":
+                print("[VirusTotal] Scan skipped: VIRUSTOTAL_API_KEY is empty.", flush=True)
+                await message.reply("⚠️ Антивирус включён, но VIRUSTOTAL_API_KEY не задан. Файл не проверен.")
+            elif scan == "too_large":
+                await message.reply("⚠️ Файл не проверен: превышен лимит VirusTotal в 32 МБ.")
+            elif scan == "pending":
+                await message.reply("⚠️ VirusTotal не завершил проверку вовремя. Файл не подтверждён как безопасный.")
+            elif isinstance(scan, str) and scan.startswith("error"):
+                await message.reply(f"⚠️ Не удалось проверить файл через VirusTotal ({scan}).")
+            else:
+                await message.reply("⚠️ Не удалось получить результат проверки VirusTotal. Файл не подтверждён как безопасный.")
+        else:
+            print(f"[VirusTotal] Scan skipped: antimalware disabled for chat={message.chat.id}", flush=True)
         return
 
     # Администраторы пропускают обычные модерационные проверки,
