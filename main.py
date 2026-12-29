@@ -617,7 +617,7 @@ async def scan_file_with_virustotal(file_id, file_name):
                         details = (await response.text())[:500]
                         print(
                             f"[VirusTotal] Analysis polling failed: HTTP {response.status}, "
-                            f"attempt={attempt}/60: {details}",
+                            f"attempt={attempt}/12: {details}",
                             flush=True,
                         )
                         return f"error_{response.status}"
@@ -641,7 +641,7 @@ async def scan_file_with_virustotal(file_id, file_name):
 
                 print(
                     f"[VirusTotal] Analysis still pending: file={file_name or 'upload.bin'}, "
-                    f"status={status}, attempt={attempt}/60",
+                    f"status={status}, attempt={attempt}/12",
                     flush=True,
                 )
 
