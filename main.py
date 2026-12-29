@@ -1512,10 +1512,9 @@ async def all_messages_handler(message: types.Message):
     remember_chat(message.chat)
     remember_user(message.from_user)
     await track_help_message(message)
-    if message.from_user and await is_admin(message.chat.id, message.from_user.id):
-        return
     if not message.from_user or message.from_user.is_bot:
         return
+    sender_is_admin = await is_admin(message.chat.id, message.from_user.id)
     text = message.text or message.caption or ""
     if text.startswith("/"):
         return
@@ -1558,8 +1557,11 @@ async def all_messages_handler(message: types.Message):
             admin_report(message.chat.id, f"⚠️ Не удалось проверить файл {message.document.file_name or ''}: {scan}.")
 
         return
-    settings = settings_for(message.chat.id)
-    user_id = message.from_user.id
+
+    # Администраторы пропускают обычные модерационные проверки,
+    # но документы уже прошли антивирусную проверку выше.
+    if sender_is_admin:
+        return
 
     if settings.get("antiphishing", True) and looks_like_phishing(message):
         try:
