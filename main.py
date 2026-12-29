@@ -477,9 +477,9 @@ def moderator_suggestion(chat_id, user_id, category, details, cooldown=300):
     assistant_alert_cooldowns[key] = now
     admin_report(
         chat_id,
-        f"🤖 <b>Помощник модератора · {html.escape(category)}</b>\\n"
-        f"Участник: <code>{user_id}</code>\\n"
-        f"{html.escape(details[:900])}\\n"
+        f"🤖 <b>Помощник модератора · {html.escape(category)}</b>\n"
+        f"Участник: <code>{user_id}</code>\n"
+        f"{html.escape(details[:900])}\n"
         "Рекомендация: проверьте контекст и историю участника. Наказание автоматически не применяется.",
     )
 
