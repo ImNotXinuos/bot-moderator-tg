@@ -123,8 +123,11 @@ def update_setting(chat_id, key, value):
 def remember_chat(chat):
     if chat and chat.type in ("group", "supergroup"):
         cid = str(chat.id)
+        is_new = cid not in known_chats
         known_chats[cid] = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
         save_json(CHATS_FILE, known_chats)
+        if is_new:
+            print(f"Зарегистрирован чат: {chat.title or cid} ({cid}). Всего известных чатов: {len(known_chats)}. Файл: {os.path.abspath(CHATS_FILE)}", flush=True)
         settings_for(chat.id)
 
 
@@ -593,6 +596,7 @@ async def reputation_top_handler(message: types.Message):
 async def bot_permissions_handler(message: types.Message):
     if not await require_admin(message):
         return
+    remember_chat(message.chat)
     try:
         missing = await check_bot_permissions(message.chat.id)
         await message.reply("⚠️ Не хватает прав:\n• " + "\n• ".join(missing) if missing else "✅ Основные права бота на модерацию проверены.")
@@ -1593,6 +1597,7 @@ async def main():
     await start_web_server()
     print(f"Web server started on port {PORT}", flush=True)
     print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.", flush=True)
+    print(f"Рабочая папка: {os.getcwd()}. Файл чатов: {os.path.abspath(CHATS_FILE)}. Файл существует: {os.path.exists(CHATS_FILE)}", flush=True)
     asyncio.create_task(restore_expired_admin_mutes())
     asyncio.create_task(restore_expired_chat_controls())
     print(f"Известных чатов для уведомления: {len(known_chats)}", flush=True)
