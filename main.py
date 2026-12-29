@@ -23,6 +23,7 @@ dp = Dispatcher()
 USERS_CACHE_FILE = "users_cache.json"
 SETTINGS_FILE = "chat_settings.json"
 CHATS_FILE = "known_chats.json"
+ADMIN_MUTES_FILE = "admin_mutes.json"
 
 LINK_REGEX = re.compile(
     r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|"
@@ -53,6 +54,7 @@ def save_json(filename, data):
 user_cache = load_json(USERS_CACHE_FILE)
 chat_settings = load_json(SETTINGS_FILE)
 known_chats = load_json(CHATS_FILE)
+admin_mutes = load_json(ADMIN_MUTES_FILE)
 
 DEFAULT_SETTINGS = {
     "block_links": True,
@@ -263,6 +265,154 @@ def no_send_permissions():
         can_send_other_messages=False,
         can_add_web_page_previews=False,
     )
+
+
+
+# Сохраняем исходные права администраторов, временно разжалованных из-за мута.
+ADMIN_RIGHT_FIELDS = (
+    "is_anonymous",
+    "can_manage_chat",
+    "can_delete_messages",
+    "can_manage_video_chats",
+    "can_restrict_members",
+    "can_promote_members",
+    "can_change_info",
+    "can_invite_users",
+    "can_post_messages",
+    "can_edit_messages",
+    "can_pin_messages",
+    "can_manage_topics",
+)
+
+
+def save_admin_mutes():
+    save_json(ADMIN_MUTES_FILE, admin_mutes)
+
+
+def admin_rights_snapshot(member):
+    return {field: bool(getattr(member, field, False)) for field in ADMIN_RIGHT_FIELDS}
+
+
+async def restore_admin_rights(chat_id, user_id, record):
+    """Возвращает прежние права, не перезаписывая уже изменённую админку."""
+    member = await bot.get_chat_member(chat_id, user_id)
+    if member.status == "administrator":
+        # Права уже восстановлены вручную — не трогаем их.
+        return True
+    if member.status not in ("member", "restricted"):
+        # Пользователь вышел или был удалён из чата.
+        return True
+
+    await bot.promote_chat_member(
+        chat_id=chat_id,
+        user_id=user_id,
+        **record["rights"],
+    )
+    custom_title = record.get("custom_title")
+    if custom_title:
+        await bot.set_chat_administrator_custom_title(
+            chat_id=chat_id,
+            user_id=user_id,
+            custom_title=custom_title,
+        )
+    return True
+
+
+async def restore_expired_admin_mutes():
+    """Периодически восстанавливает админов после окончания временного мута."""
+    while True:
+        now = time.time()
+        for key, record in list(admin_mutes.items()):
+            if float(record.get("expires_at", 0)) > now:
+                continue
+            try:
+                chat_id = int(record["chat_id"])
+                user_id = int(record["user_id"])
+                await restore_admin_rights(chat_id, user_id, record)
+                admin_mutes.pop(key, None)
+                save_admin_mutes()
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        f"🔊 Мут пользователя <a href=\"tg://user?id={user_id}\">снят</a>. Прежние права администратора восстановлены.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                # Не удаляем запись: повторим попытку на следующем цикле.
+                print(f"Не удалось восстановить права администратора ({key}): {exc}")
+        await asyncio.sleep(10)
+
+
+async def mute_administrator(chat_id, user_id, duration):
+    """Снимает админку, выдаёт мут и планирует возврат исходных прав."""
+    key = f"{chat_id}:{user_id}"
+    until = datetime.now(timezone.utc) + duration
+    expires_at = until.timestamp()
+
+    existing = admin_mutes.get(key)
+    if existing:
+        # Повторный мут продлевает срок, не теряя первоначальные права.
+        existing["expires_at"] = expires_at
+        save_admin_mutes()
+        await bot.restrict_chat_member(
+            chat_id,
+            user_id,
+            permissions=no_send_permissions(),
+            until_date=until,
+        )
+        return
+
+    member = await bot.get_chat_member(chat_id, user_id)
+    if member.status == "creator":
+        raise RuntimeError("Нельзя временно разжаловать владельца чата.")
+    if member.status != "administrator":
+        await bot.restrict_chat_member(
+            chat_id,
+            user_id,
+            permissions=no_send_permissions(),
+            until_date=until,
+        )
+        return
+    if not getattr(member, "can_be_edited", False):
+        raise RuntimeError(
+            "Telegram не разрешает боту изменять права этого администратора. "
+            "Проверь, что бот имеет достаточный уровень прав."
+        )
+
+    record = {
+        "chat_id": chat_id,
+        "user_id": user_id,
+        "expires_at": expires_at,
+        "rights": admin_rights_snapshot(member),
+        "custom_title": getattr(member, "custom_title", None),
+    }
+    admin_mutes[key] = record
+    save_admin_mutes()
+
+    try:
+        # Сначала разжаловываем, иначе Telegram не даст наложить ограничения.
+        await bot.promote_chat_member(
+            chat_id=chat_id,
+            user_id=user_id,
+            **{field: False for field in ADMIN_RIGHT_FIELDS},
+        )
+        await bot.restrict_chat_member(
+            chat_id,
+            user_id,
+            permissions=no_send_permissions(),
+            until_date=until,
+        )
+    except Exception:
+        # Если выдача мута не удалась, пытаемся вернуть исходную админку.
+        try:
+            await restore_admin_rights(chat_id, user_id, record)
+            admin_mutes.pop(key, None)
+            save_admin_mutes()
+        except Exception as restore_exc:
+            print(f"Не удалось вернуть админку после ошибки мута ({key}): {restore_exc}")
+        raise
 
 
 async def apply_mute(chat_id, user_id, minutes=15):
@@ -579,9 +729,12 @@ async def mute_handler(message: types.Message):
         await message.reply("Минимальная длительность мута — 30 секунд.")
         return
     try:
-        await bot.restrict_chat_member(message.chat.id, user_id, permissions=no_send_permissions(), until_date=datetime.now(timezone.utc) + duration)
+        await mute_administrator(message.chat.id, user_id, duration)
         increment_stat(message.chat.id, "mutes")
-        await message.reply(f"🔇 Пользователь {name} отправлен в мут на {label}.")
+        await message.reply(
+            f"🔇 Пользователь {name} отправлен в мут на {label}."
+            " Если это был администратор, его прежние права будут автоматически восстановлены после окончания мута."
+        )
     except Exception as exc:
         await message.reply(f"Не удалось выдать мут: {exc}")
 
@@ -596,9 +749,17 @@ async def unmute_handler(message: types.Message):
         return
     try:
         await bot.restrict_chat_member(message.chat.id, user_id, permissions=full_permissions())
-        await message.reply(f"✅ С пользователя {name} снят мут.")
+        key = f"{message.chat.id}:{user_id}"
+        record = admin_mutes.get(key)
+        if record:
+            await restore_admin_rights(message.chat.id, user_id, record)
+            admin_mutes.pop(key, None)
+            save_admin_mutes()
+            await message.reply(f"✅ С пользователя {name} снят мут, прежние права администратора восстановлены.")
+        else:
+            await message.reply(f"✅ С пользователя {name} снят мут.")
     except Exception as exc:
-        await message.reply(f"Не удалось снять мут: {exc}")
+        await message.reply(f"Не удалось снять мут или восстановить права администратора: {exc}")
 
 
 @dp.message()
@@ -701,6 +862,7 @@ async def main():
     print(f"Web server started on port {PORT}")
     print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.")
     await notify_chats_about_restart()
+    asyncio.create_task(restore_expired_admin_mutes())
     await dp.start_polling(bot)
 
 
