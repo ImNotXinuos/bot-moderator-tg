@@ -553,7 +553,9 @@ async def scan_file_with_virustotal(file_id, file_name):
         form = aiohttp.FormData()
         form.add_field("file", file_content, filename=file_name or "upload.bin", content_type="application/octet-stream")
         headers = {"x-apikey": VIRUSTOTAL_API_KEY}
-        timeout = aiohttp.ClientTimeout(total=150)
+        # VirusTotal иногда обрабатывает новые файлы дольше минуты.
+        # Даём анализу до 5 минут и оставляем запас на загрузку/HTTP-запросы.
+        timeout = aiohttp.ClientTimeout(total=360, connect=30, sock_read=60)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
                 if response.status not in (200, 201):
@@ -563,25 +565,61 @@ async def scan_file_with_virustotal(file_id, file_name):
                 payload = await response.json()
             analysis_id = payload.get("data", {}).get("id")
             if not analysis_id:
+                print(f"[VirusTotal] Upload response has no analysis ID: {str(payload)[:500]}", flush=True)
                 return "unknown"
-            # Не считаем файл безопасным, пока VirusTotal не завершил анализ.
-            for _ in range(12):
+
+            analysis_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
+            # До 60 проверок с интервалом 5 секунд: максимум около 5 минут.
+            for attempt in range(1, 61):
                 await asyncio.sleep(5)
-                async with session.get(f"https://www.virustotal.com/api/v3/analyses/{analysis_id}", headers=headers) as response:
+                async with session.get(analysis_url, headers=headers) as response:
+                    if response.status == 429:
+                        retry_after = response.headers.get("Retry-After", "unknown")
+                        details = (await response.text())[:300]
+                        print(
+                            f"[VirusTotal] Polling rate limited (HTTP 429), attempt={attempt}/60, "
+                            f"retry_after={retry_after}, details={details}",
+                            flush=True,
+                        )
+                        # Не объявляем файл чистым при ограничении API.
+                        return "error_429"
                     if response.status != 200:
                         details = (await response.text())[:500]
-                        print(f"[VirusTotal] Analysis polling failed: HTTP {response.status}: {details}", flush=True)
+                        print(
+                            f"[VirusTotal] Analysis polling failed: HTTP {response.status}, "
+                            f"attempt={attempt}/60: {details}",
+                            flush=True,
+                        )
                         return f"error_{response.status}"
                     result = await response.json()
+
                 attributes = result.get("data", {}).get("attributes", {})
-                if attributes.get("status") == "completed":
+                status = attributes.get("status", "unknown")
+                if status == "completed":
                     stats = attributes.get("stats", {})
                     verdict = {
                         "malicious": int(stats.get("malicious", 0)),
                         "suspicious": int(stats.get("suspicious", 0)),
                     }
-                    print(f"[VirusTotal] Scan completed: file={file_name or 'upload.bin'}, size={len(file_content)}, malicious={verdict['malicious']}, suspicious={verdict['suspicious']}", flush=True)
+                    print(
+                        f"[VirusTotal] Scan completed: file={file_name or 'upload.bin'}, "
+                        f"size={len(file_content)}, attempts={attempt}, "
+                        f"malicious={verdict['malicious']}, suspicious={verdict['suspicious']}",
+                        flush=True,
+                    )
                     return verdict
+
+                print(
+                    f"[VirusTotal] Analysis still pending: file={file_name or 'upload.bin'}, "
+                    f"status={status}, attempt={attempt}/60",
+                    flush=True,
+                )
+
+            print(
+                f"[VirusTotal] Analysis timeout after 5 minutes: file={file_name or 'upload.bin'}, "
+                f"analysis_id={analysis_id}",
+                flush=True,
+            )
             return "pending"
     except Exception as exc:
         print(f"[VirusTotal] Scan exception: {type(exc).__name__}: {exc}", flush=True)
