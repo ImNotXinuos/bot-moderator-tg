@@ -30,13 +30,17 @@ if not TOKEN:
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-USERS_CACHE_FILE = "users_cache.json"
-SETTINGS_FILE = "chat_settings.json"
-CHATS_FILE = "known_chats.json"
-ADMIN_MUTES_FILE = "admin_mutes.json"
-REPUTATION_FILE = "reputation.json"
-HELP_QUESTIONS_FILE = "help_questions.json"
-REENTRY_FILE = "reentry_history.json"
+# Храним JSON рядом с main.py, а не в текущей рабочей папке процесса.
+# На некоторых хостингах cwd может отличаться между запусками.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+USERS_CACHE_FILE = os.path.join(BASE_DIR, "users_cache.json")
+SETTINGS_FILE = os.path.join(BASE_DIR, "chat_settings.json")
+CHATS_FILE = os.path.join(BASE_DIR, "known_chats.json")
+ADMIN_MUTES_FILE = os.path.join(BASE_DIR, "admin_mutes.json")
+REPUTATION_FILE = os.path.join(BASE_DIR, "reputation.json")
+HELP_QUESTIONS_FILE = os.path.join(BASE_DIR, "help_questions.json")
+REENTRY_FILE = os.path.join(BASE_DIR, "reentry_history.json")
 VIRUSTOTAL_API_KEY = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
 
 LINK_REGEX = re.compile(
@@ -50,19 +54,40 @@ def load_json(filename):
     try:
         with open(filename, "r", encoding="utf-8") as file:
             data = json.load(file)
-            return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+            if isinstance(data, dict):
+                print(f"JSON загружен: {filename}; записей: {len(data)}", flush=True)
+                return data
+            print(f"JSON имеет неверный формат (ожидался объект): {filename}", flush=True)
+            return {}
+    except FileNotFoundError:
+        print(f"JSON-файл пока отсутствует: {filename}", flush=True)
+        return {}
+    except json.JSONDecodeError as exc:
+        print(f"JSON повреждён: {filename}; строка {exc.lineno}, столбец {exc.colno}: {exc.msg}", flush=True)
+        return {}
+    except OSError as exc:
+        print(f"Не удалось прочитать JSON {filename}: {exc}", flush=True)
         return {}
 
 
 def save_json(filename, data):
+    temp_name = filename + ".tmp"
     try:
-        temp_name = filename + ".tmp"
+        os.makedirs(os.path.dirname(filename) or BASE_DIR, exist_ok=True)
         with open(temp_name, "w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temp_name, filename)
-    except OSError as exc:
-        print(f"Не удалось сохранить {filename}: {exc}")
+        return True
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"Не удалось сохранить {filename}: {type(exc).__name__}: {exc}", flush=True)
+        try:
+            if os.path.exists(temp_name):
+                os.remove(temp_name)
+        except OSError:
+            pass
+        return False
 
 
 user_cache = load_json(USERS_CACHE_FILE)
@@ -125,9 +150,13 @@ def remember_chat(chat):
         cid = str(chat.id)
         is_new = cid not in known_chats
         known_chats[cid] = {"id": chat.id, "title": chat.title or "Групповой чат", "type": chat.type}
-        save_json(CHATS_FILE, known_chats)
-        if is_new:
-            print(f"Зарегистрирован чат: {chat.title or cid} ({cid}). Всего известных чатов: {len(known_chats)}. Файл: {os.path.abspath(CHATS_FILE)}", flush=True)
+        saved = save_json(CHATS_FILE, known_chats)
+        print(
+            f"{'Зарегистрирован' if is_new else 'Обновлён'} чат: {chat.title or cid} ({cid}); "
+            f"известных чатов: {len(known_chats)}; запись на диск: {'OK' if saved else 'ОШИБКА'}; "
+            f"файл: {CHATS_FILE}; существует: {os.path.exists(CHATS_FILE)}",
+            flush=True,
+        )
         settings_for(chat.id)
 
 
@@ -1597,7 +1626,13 @@ async def main():
     await start_web_server()
     print(f"Web server started on port {PORT}", flush=True)
     print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.", flush=True)
-    print(f"Рабочая папка: {os.getcwd()}. Файл чатов: {os.path.abspath(CHATS_FILE)}. Файл существует: {os.path.exists(CHATS_FILE)}", flush=True)
+    print(
+        f"Папка скрипта: {BASE_DIR}; текущая рабочая папка: {os.getcwd()}; "
+        f"файл чатов: {CHATS_FILE}; существует: {os.path.exists(CHATS_FILE)}; "
+        f"размер: {os.path.getsize(CHATS_FILE) if os.path.exists(CHATS_FILE) else 0} байт; "
+        f"загружено чатов: {len(known_chats)}",
+        flush=True,
+    )
     asyncio.create_task(restore_expired_admin_mutes())
     asyncio.create_task(restore_expired_chat_controls())
     print(f"Известных чатов для уведомления: {len(known_chats)}", flush=True)
