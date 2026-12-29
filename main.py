@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.filters import Command
@@ -94,6 +95,7 @@ message_history = defaultdict(lambda: deque(maxlen=30))
 join_history = defaultdict(lambda: deque(maxlen=30))
 raid_until = defaultdict(float)
 pending_verifications = {}
+assistant_alert_cooldowns = {}
 
 
 def settings_for(chat_id):
@@ -466,6 +468,21 @@ def admin_report(chat_id, text):
             print(f"Не удалось отправить отчёт модераторам: {exc}")
     asyncio.create_task(send())
 
+def moderator_suggestion(chat_id, user_id, category, details, cooldown=300):
+    """Отправляет модераторам подсказку с ограничением частоты, без автоматического наказания."""
+    key = (chat_id, user_id, category)
+    now = time.monotonic()
+    if now - assistant_alert_cooldowns.get(key, 0) < cooldown:
+        return
+    assistant_alert_cooldowns[key] = now
+    admin_report(
+        chat_id,
+        f"🤖 <b>Помощник модератора · {html.escape(category)}</b>\\n"
+        f"Участник: <code>{user_id}</code>\\n"
+        f"{html.escape(details[:900])}\\n"
+        "Рекомендация: проверьте контекст и историю участника. Наказание автоматически не применяется.",
+    )
+
 
 async def scan_qr_image(file_id):
     if cv2 is None or np is None:
@@ -493,11 +510,11 @@ async def scan_file_with_virustotal(file_id, file_name):
         return "not_configured"
     try:
         stream = await bot.download(file_id)
-        content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
-        if len(content) > 32 * 1024 * 1024:
+        file_content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
+        if len(file_content) > 32 * 1024 * 1024:
             return "too_large"
         form = aiohttp.FormData()
-        form.add_field("file", content, filename=file_name or "upload.bin", content_type="application/octet-stream")
+        form.add_field("file", file_content, filename=file_name or "upload.bin", content_type="application/octet-stream")
         headers = {"x-apikey": VIRUSTOTAL_API_KEY}
         timeout = aiohttp.ClientTimeout(total=90)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -508,13 +525,21 @@ async def scan_file_with_virustotal(file_id, file_name):
             analysis_id = payload.get("data", {}).get("id")
             if not analysis_id:
                 return "unknown"
-            await asyncio.sleep(4)
-            async with session.get(f"https://www.virustotal.com/api/v3/analyses/{analysis_id}", headers=headers) as response:
-                if response.status != 200:
-                    return f"error_{response.status}"
-                result = await response.json()
-            stats = result.get("data", {}).get("attributes", {}).get("stats", {})
-            return {"malicious": int(stats.get("malicious", 0)), "suspicious": int(stats.get("suspicious", 0))}
+            # Не считаем файл безопасным, пока VirusTotal не завершил анализ.
+            for _ in range(12):
+                await asyncio.sleep(5)
+                async with session.get(f"https://www.virustotal.com/api/v3/analyses/{analysis_id}", headers=headers) as response:
+                    if response.status != 200:
+                        return f"error_{response.status}"
+                    result = await response.json()
+                attributes = result.get("data", {}).get("attributes", {})
+                if attributes.get("status") == "completed":
+                    stats = attributes.get("stats", {})
+                    return {
+                        "malicious": int(stats.get("malicious", 0)),
+                        "suspicious": int(stats.get("suspicious", 0)),
+                    }
+            return "pending"
     except Exception as exc:
         print(f"VirusTotal scan error: {exc}")
         return "error"
@@ -525,7 +550,11 @@ async def check_bot_permissions(chat_id):
     member = await bot.get_chat_member(chat_id, me.id)
     if member.status not in ("administrator", "creator"):
         return ["Бот не является администратором."]
-    required = {"can_delete_messages": "удаление сообщений", "can_restrict_members": "муты и баны"}
+    required = {
+        "can_delete_messages": "удаление сообщений",
+        "can_restrict_members": "муты и баны",
+        "can_invite_users": "приглашение участников",
+    }
     return [label for field, label in required.items() if not getattr(member, field, False)]
 
 
@@ -1205,6 +1234,10 @@ async def all_messages_handler(message: types.Message):
             admin_report(message.chat.id, "⚠️ Антивирус включён, но не задан VIRUSTOTAL_API_KEY.")
         elif scan == "too_large":
             admin_report(message.chat.id, f"⚠️ Файл {message.document.file_name or ''} не проверен: превышен лимит 32 МБ.")
+        elif scan == "pending":
+            admin_report(message.chat.id, f"⚠️ VirusTotal не успел завершить проверку файла {message.document.file_name or ''}. Файл не подтверждён как безопасный.")
+        elif isinstance(scan, str) and scan.startswith("error"):
+            admin_report(message.chat.id, f"⚠️ Не удалось проверить файл {message.document.file_name or ''}: {scan}.")
 
         return
     settings = settings_for(message.chat.id)
@@ -1247,17 +1280,30 @@ async def all_messages_handler(message: types.Message):
     if settings.get("context_moderation", True):
         abusive, matched_terms = classify_contextual_abuse(text)
         if abusive:
-            change_reputation(message.chat.id, user_id, -3, "contextual_abuse")
-            admin_report(message.chat.id, f"🧠 Возможная травля: пользователь {user_id}; совпадения: {', '.join(matched_terms)}. Проверьте контекст.")
+            moderator_suggestion(
+                message.chat.id,
+                user_id,
+                "возможная травля",
+                f"Совпавшие выражения: {', '.join(matched_terms)}. Сообщение: {text[:500]}",
+            )
             increment_stat(message.chat.id, "context_flags")
 
     if settings.get("ad_detection", True) and looks_like_ad(text):
-        change_reputation(message.chat.id, user_id, -2, "suspected_ad")
-        admin_report(message.chat.id, f"📢 Возможная реклама от {user_id}:\n{text[:700]}")
+        moderator_suggestion(
+            message.chat.id,
+            user_id,
+            "возможная реклама",
+            f"Сообщение: {text[:700]}",
+        )
         increment_stat(message.chat.id, "ad_flags")
 
     if settings.get("moderator_assistant", True) and get_reputation(message.chat.id, user_id) < 25:
-        admin_report(message.chat.id, f"🤖 Помощник модератора: рейтинг пользователя {user_id} ниже 25/100. Рекомендация — проверить историю; автоматическое наказание не применяется.")
+        moderator_suggestion(
+            message.chat.id,
+            user_id,
+            "низкая репутация",
+            f"Текущий рейтинг: {get_reputation(message.chat.id, user_id)}/100. Проверьте историю нарушений.",
+        )
 
     flood_key = flood_content_key(message)
     if settings.get("antiflood", True) and flood_key and similar_to_recent(message.chat.id, user_id, flood_key):
