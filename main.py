@@ -558,14 +558,45 @@ async def scan_file_with_virustotal(file_id, file_name):
         timeout = aiohttp.ClientTimeout(total=360, connect=30, sock_read=60)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
-                if response.status not in (200, 201):
+                if response.status in (200, 201):
+                    payload = await response.json()
+                    analysis_id = payload.get("data", {}).get("id")
+                elif response.status == 409:
+                    # Файл уже есть в базе VirusTotal. Запрашиваем новый анализ по SHA-256.
+                    import hashlib
+                    file_hash = hashlib.sha256(file_content).hexdigest()
+                    details = (await response.text())[:500]
+                    print(
+                        f"[VirusTotal] File already exists (HTTP 409): file={file_name or 'upload.bin'}, "
+                        f"sha256={file_hash}, details={details}. Requesting re-analysis.",
+                        flush=True,
+                    )
+                    async with session.post(
+                        f"https://www.virustotal.com/api/v3/files/{file_hash}/analyse",
+                        headers=headers,
+                    ) as rescan_response:
+                        if rescan_response.status not in (200, 201):
+                            rescan_details = (await rescan_response.text())[:500]
+                            print(
+                                f"[VirusTotal] Re-analysis request failed: HTTP {rescan_response.status}: "
+                                f"{rescan_details}",
+                                flush=True,
+                            )
+                            return f"error_rescan_{rescan_response.status}"
+                        payload = await rescan_response.json()
+                        analysis_id = payload.get("data", {}).get("id")
+                        print(
+                            f"[VirusTotal] Re-analysis requested successfully: sha256={file_hash}, "
+                            f"analysis_id={analysis_id}",
+                            flush=True,
+                        )
+                else:
                     details = (await response.text())[:500]
                     print(f"[VirusTotal] Upload failed: HTTP {response.status}: {details}", flush=True)
                     return f"error_{response.status}"
-                payload = await response.json()
-            analysis_id = payload.get("data", {}).get("id")
+
             if not analysis_id:
-                print(f"[VirusTotal] Upload response has no analysis ID: {str(payload)[:500]}", flush=True)
+                print(f"[VirusTotal] Upload/re-analysis response has no analysis ID: {str(payload)[:500]}", flush=True)
                 return "unknown"
 
             analysis_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
