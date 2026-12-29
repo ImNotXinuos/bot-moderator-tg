@@ -976,7 +976,7 @@ def persist_help_questions():
 async def remind_unanswered_question(key):
     await asyncio.sleep(600)
     item = help_questions.get(key)
-    if not item or item.get("answered") or item.get("reminded"):
+    if not item or item.get("answered") or item.get("candidate_answer_id") or item.get("reminded"):
         return
     try:
         sent = await bot.send_message(
@@ -1211,6 +1211,8 @@ register_toggle(["включитьрекламу", "onads"], "ad_detection", Tru
 register_toggle(["выключитьрекламу", "offads"], "ad_detection", False, "определение рекламы")
 register_toggle(["включитьпомощника", "onassistant"], "moderator_assistant", True, "помощник модератора")
 register_toggle(["выключитьпомощника", "offassistant"], "moderator_assistant", False, "помощник модератора")
+register_toggle(["включитьпомощь", "onhelp"], "help_assistant", True, "поиск вопросов и ответов")
+register_toggle(["выключитьпомощь", "offhelp"], "help_assistant", False, "поиск вопросов и ответов")
 register_toggle(["включитьрепутацию", "onreputation"], "reputation", True, "система репутации")
 register_toggle(["выключитьрепутацию", "offreputation"], "reputation", False, "система репутации")
 
