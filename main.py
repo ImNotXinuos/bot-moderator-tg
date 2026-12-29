@@ -1565,6 +1565,7 @@ async def all_messages_handler(message: types.Message):
         repeated_flood = bool(flood_key and similar_to_recent(message.chat.id, user_id, flood_key))
     else:
         short_flood = False
+        repeated_flood = False
 
     if short_flood or repeated_flood:
         try:
