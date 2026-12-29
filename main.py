@@ -601,14 +601,14 @@ async def scan_file_with_virustotal(file_id, file_name):
                 return "unknown"
 
             analysis_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
-            for attempt in range(1, 61):
+            for attempt in range(1, 13):
                 await asyncio.sleep(5)
                 async with session.get(analysis_url, headers=headers) as response:
                     if response.status == 429:
                         retry_after = response.headers.get("Retry-After", "unknown")
                         details = (await response.text())[:300]
                         print(
-                            f"[VirusTotal] Polling rate limited (HTTP 429), attempt={attempt}/60, "
+                            f"[VirusTotal] Polling rate limited (HTTP 429), attempt={attempt}/12, "
                             f"retry_after={retry_after}, details={details}",
                             flush=True,
                         )
@@ -646,7 +646,7 @@ async def scan_file_with_virustotal(file_id, file_name):
                 )
 
             print(
-                f"[VirusTotal] Analysis timeout after 5 minutes: file={file_name or 'upload.bin'}, "
+                f"[VirusTotal] Analysis timeout after 1 minute: file={file_name or 'upload.bin'}, "
                 f"analysis_id={analysis_id}. Checking whether the file report was refreshed.",
                 flush=True,
             )
