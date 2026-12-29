@@ -544,33 +544,34 @@ async def scan_file_with_virustotal(file_id, file_name):
     if not VIRUSTOTAL_API_KEY:
         return "not_configured"
     try:
+        import hashlib
+
         stream = await bot.download(file_id)
         file_content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
         if len(file_content) > 32 * 1024 * 1024:
             print(f"[VirusTotal] File too large: {file_name}, size={len(file_content)}", flush=True)
             return "too_large"
+        file_hash = hashlib.sha256(file_content).hexdigest()
         print(f"[VirusTotal] Starting scan: file={file_name or 'upload.bin'}, size={len(file_content)}, key_configured=True", flush=True)
         form = aiohttp.FormData()
         form.add_field("file", file_content, filename=file_name or "upload.bin", content_type="application/octet-stream")
         headers = {"x-apikey": VIRUSTOTAL_API_KEY}
-        # VirusTotal иногда обрабатывает новые файлы дольше минуты.
-        # Даём анализу до 5 минут и оставляем запас на загрузку/HTTP-запросы.
+        # Даём анализу до 5 минут; при таймауте дополнительно проверим свежесть отчёта файла.
         timeout = aiohttp.ClientTimeout(total=360, connect=30, sock_read=60)
+        scan_requested_at = int(time.time())
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
                 if response.status in (200, 201):
                     payload = await response.json()
                     analysis_id = payload.get("data", {}).get("id")
                 elif response.status == 409:
-                    # Файл уже есть в базе VirusTotal. Запрашиваем новый анализ по SHA-256.
-                    import hashlib
-                    file_hash = hashlib.sha256(file_content).hexdigest()
                     details = (await response.text())[:500]
                     print(
                         f"[VirusTotal] File already exists (HTTP 409): file={file_name or 'upload.bin'}, "
                         f"sha256={file_hash}, details={details}. Requesting re-analysis.",
                         flush=True,
                     )
+                    scan_requested_at = int(time.time())
                     async with session.post(
                         f"https://www.virustotal.com/api/v3/files/{file_hash}/analyse",
                         headers=headers,
@@ -600,7 +601,6 @@ async def scan_file_with_virustotal(file_id, file_name):
                 return "unknown"
 
             analysis_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
-            # До 60 проверок с интервалом 5 секунд: максимум около 5 минут.
             for attempt in range(1, 61):
                 await asyncio.sleep(5)
                 async with session.get(analysis_url, headers=headers) as response:
@@ -612,7 +612,6 @@ async def scan_file_with_virustotal(file_id, file_name):
                             f"retry_after={retry_after}, details={details}",
                             flush=True,
                         )
-                        # Не объявляем файл чистым при ограничении API.
                         return "error_429"
                     if response.status != 200:
                         details = (await response.text())[:500]
@@ -648,9 +647,45 @@ async def scan_file_with_virustotal(file_id, file_name):
 
             print(
                 f"[VirusTotal] Analysis timeout after 5 minutes: file={file_name or 'upload.bin'}, "
-                f"analysis_id={analysis_id}",
+                f"analysis_id={analysis_id}. Checking whether the file report was refreshed.",
                 flush=True,
             )
+            # Резервный путь: GET /files/{sha256}. Используем отчёт только если
+            # VirusTotal обновил дату анализа после нашего запроса на сканирование.
+            async with session.get(
+                f"https://www.virustotal.com/api/v3/files/{file_hash}",
+                headers=headers,
+            ) as report_response:
+                if report_response.status == 200:
+                    report_payload = await report_response.json()
+                    report_attrs = report_payload.get("data", {}).get("attributes", {})
+                    report_date = int(report_attrs.get("last_analysis_date") or 0)
+                    if report_date >= scan_requested_at:
+                        report_stats = report_attrs.get("last_analysis_stats", {})
+                        verdict = {
+                            "malicious": int(report_stats.get("malicious", 0)),
+                            "suspicious": int(report_stats.get("suspicious", 0)),
+                            "analysis_date": report_date,
+                        }
+                        print(
+                            f"[VirusTotal] Fresh file report found after polling timeout: "
+                            f"last_analysis_date={report_date}, malicious={verdict['malicious']}, "
+                            f"suspicious={verdict['suspicious']}",
+                            flush=True,
+                        )
+                        return verdict
+                    print(
+                        f"[VirusTotal] File report is stale: last_analysis_date={report_date}, "
+                        f"scan_requested_at={scan_requested_at}. Not using old verdict.",
+                        flush=True,
+                    )
+                else:
+                    report_details = (await report_response.text())[:400]
+                    print(
+                        f"[VirusTotal] Fallback file report failed: HTTP {report_response.status}: "
+                        f"{report_details}",
+                        flush=True,
+                    )
             return "pending"
     except Exception as exc:
         print(f"[VirusTotal] Scan exception: {type(exc).__name__}: {exc}", flush=True)
