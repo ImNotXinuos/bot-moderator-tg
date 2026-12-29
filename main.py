@@ -547,14 +547,18 @@ async def scan_file_with_virustotal(file_id, file_name):
         stream = await bot.download(file_id)
         file_content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
         if len(file_content) > 32 * 1024 * 1024:
+            print(f"[VirusTotal] File too large: {file_name}, size={len(file_content)}", flush=True)
             return "too_large"
+        print(f"[VirusTotal] Starting scan: file={file_name or 'upload.bin'}, size={len(file_content)}, key_configured=True", flush=True)
         form = aiohttp.FormData()
         form.add_field("file", file_content, filename=file_name or "upload.bin", content_type="application/octet-stream")
         headers = {"x-apikey": VIRUSTOTAL_API_KEY}
-        timeout = aiohttp.ClientTimeout(total=90)
+        timeout = aiohttp.ClientTimeout(total=150)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
                 if response.status not in (200, 201):
+                    details = (await response.text())[:500]
+                    print(f"[VirusTotal] Upload failed: HTTP {response.status}: {details}", flush=True)
                     return f"error_{response.status}"
                 payload = await response.json()
             analysis_id = payload.get("data", {}).get("id")
@@ -565,18 +569,22 @@ async def scan_file_with_virustotal(file_id, file_name):
                 await asyncio.sleep(5)
                 async with session.get(f"https://www.virustotal.com/api/v3/analyses/{analysis_id}", headers=headers) as response:
                     if response.status != 200:
+                        details = (await response.text())[:500]
+                        print(f"[VirusTotal] Analysis polling failed: HTTP {response.status}: {details}", flush=True)
                         return f"error_{response.status}"
                     result = await response.json()
                 attributes = result.get("data", {}).get("attributes", {})
                 if attributes.get("status") == "completed":
                     stats = attributes.get("stats", {})
-                    return {
+                    verdict = {
                         "malicious": int(stats.get("malicious", 0)),
                         "suspicious": int(stats.get("suspicious", 0)),
                     }
+                    print(f"[VirusTotal] Scan completed: file={file_name or 'upload.bin'}, size={len(file_content)}, malicious={verdict['malicious']}, suspicious={verdict['suspicious']}", flush=True)
+                    return verdict
             return "pending"
     except Exception as exc:
-        print(f"VirusTotal scan error: {exc}")
+        print(f"[VirusTotal] Scan exception: {type(exc).__name__}: {exc}", flush=True)
         return "error"
 
 
@@ -982,13 +990,19 @@ def help_tokens(value):
 
 
 def is_help_question(text):
-    lowered = (text or "").strip().lower()
+    lowered = re.sub(r"^[^a-zа-яё0-9]+", "", (text or "").strip().lower())
     if len(lowered) < 12 or lowered.startswith("/"):
         return False
-    if any(hint in lowered for hint in HELP_QUESTION_HINTS):
+    # Не считаем любое вхождение "как/помогите" вопросом: это часто встречается в ответах.
+    explicit_starts = (
+        "подскажите", "помогите", "кто знает", "кто может объяснить",
+        "не работает", "не получается", "что делать", "в чем проблема",
+        "в чём проблема", "есть решение",
+    )
+    if lowered.startswith(explicit_starts):
         return True
     return "?" in lowered and bool(re.search(
-        r"\b(как|почему|зачем|что|где|когда|кто|какой|какая|какие|сколько|можно|ли)\b",
+        r"\\b(как|почему|зачем|что|где|когда|кто|какой|какая|какие|сколько|можно|ли)\\b",
         lowered,
     ))
 
@@ -1034,25 +1048,6 @@ async def track_help_message(message: types.Message):
     if not settings.get("help_assistant", True):
         return
 
-    # Сначала определяем новый вопрос и сохраняем его для последующего сопоставления.
-    if is_help_question(text):
-        key = f"{message.chat.id}:{message.message_id}"
-        help_questions[key] = {
-            "chat_id": message.chat.id,
-            "message_id": message.message_id,
-            "author_id": message.from_user.id,
-            "author_name": message.from_user.full_name,
-            "text": text[:1200],
-            "tokens": sorted(help_tokens(text)),
-            "created_at": int(time.time()),
-            "answered": False,
-            "reminded": False,
-            "votes": [],
-        }
-        persist_help_questions()
-        asyncio.create_task(remind_unanswered_question(key))
-        return
-
     # Ищем свежий открытый вопрос в этом чате.
     now = int(time.time())
     candidates = []
@@ -1077,6 +1072,24 @@ async def track_help_message(message: types.Message):
             candidates.append((score, key, question))
 
     if not candidates:
+        # После поиска ответа регистрируем новое сообщение как вопрос.
+        if is_help_question(text):
+            key = f"{message.chat.id}:{message.message_id}"
+            help_questions[key] = {
+                "chat_id": message.chat.id,
+                "message_id": message.message_id,
+                "author_id": message.from_user.id,
+                "author_name": message.from_user.full_name,
+                "text": text[:1200],
+                "tokens": sorted(help_tokens(text)),
+                "created_at": int(time.time()),
+                "answered": False,
+                "reminded": False,
+                "votes": [],
+            }
+            persist_help_questions()
+            print(f"[HELP] Новый вопрос: chat={message.chat.id}, message={message.message_id}, user={message.from_user.id}", flush=True)
+            asyncio.create_task(remind_unanswered_question(key))
         return
     candidates.sort(key=lambda item: item[0], reverse=True)
     score, key, question = candidates[0]
@@ -1104,6 +1117,7 @@ async def track_help_message(message: types.Message):
         question["candidate_score"] = round(score, 2)
         question["candidate_seen_at"] = now
         persist_help_questions()
+        print(f"[HELP] Найден возможный ответ: chat={message.chat.id}, question={question['message_id']}, answer={message.message_id}, reply={bool(message.reply_to_message)}", flush=True)
     except Exception as exc:
         print(f"Не удалось предложить оценить ответ: {exc}")
 
@@ -1522,6 +1536,7 @@ async def all_messages_handler(message: types.Message):
             return
 
     if settings.get("antimalware", False) and message.document:
+        print(f"[VirusTotal] Document received: chat={message.chat.id}, user={user_id}, file={message.document.file_name}, size={message.document.file_size}", flush=True)
         scan = await scan_file_with_virustotal(message.document.file_id, message.document.file_name)
         if isinstance(scan, dict) and (scan["malicious"] > 0 or scan["suspicious"] > 0):
             try:
@@ -1533,6 +1548,7 @@ async def all_messages_handler(message: types.Message):
             await message.answer("🦠 Файл получил опасные оценки антивирусных движков и удалён.")
             return
         if scan == "not_configured":
+            print("[VirusTotal] Scan skipped: VIRUSTOTAL_API_KEY is empty.", flush=True)
             admin_report(message.chat.id, "⚠️ Антивирус включён, но не задан VIRUSTOTAL_API_KEY.")
         elif scan == "too_large":
             admin_report(message.chat.id, f"⚠️ Файл {message.document.file_name or ''} не проверен: превышен лимит 32 МБ.")
