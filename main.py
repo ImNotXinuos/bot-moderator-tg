@@ -41,7 +41,6 @@ ADMIN_MUTES_FILE = os.path.join(BASE_DIR, "admin_mutes.json")
 REPUTATION_FILE = os.path.join(BASE_DIR, "reputation.json")
 HELP_QUESTIONS_FILE = os.path.join(BASE_DIR, "help_questions.json")
 REENTRY_FILE = os.path.join(BASE_DIR, "reentry_history.json")
-VIRUSTOTAL_API_KEY = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
 
 LINK_REGEX = re.compile(
     r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|"
@@ -106,7 +105,6 @@ DEFAULT_SETTINGS = {
     "verification": False,
     "antiscam": True,
     "antiphishing": True,
-    "antimalware": True,
     "antqr": True,
     "reentry_protection": True,
     "context_moderation": True,
@@ -538,158 +536,6 @@ async def scan_qr_image(file_id):
     except Exception as exc:
         print(f"Ошибка QR-проверки: {exc}")
         return []
-
-
-async def scan_file_with_virustotal(file_id, file_name):
-    if not VIRUSTOTAL_API_KEY:
-        return "not_configured"
-    try:
-        import hashlib
-
-        stream = await bot.download(file_id)
-        file_content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
-        if len(file_content) > 32 * 1024 * 1024:
-            print(f"[VirusTotal] File too large: {file_name}, size={len(file_content)}", flush=True)
-            return "too_large"
-        file_hash = hashlib.sha256(file_content).hexdigest()
-        print(f"[VirusTotal] Starting scan: file={file_name or 'upload.bin'}, size={len(file_content)}, key_configured=True", flush=True)
-        form = aiohttp.FormData()
-        form.add_field("file", file_content, filename=file_name or "upload.bin", content_type="application/octet-stream")
-        headers = {"x-apikey": VIRUSTOTAL_API_KEY}
-        # Даём анализу до 5 минут; при таймауте дополнительно проверим свежесть отчёта файла.
-        timeout = aiohttp.ClientTimeout(total=360, connect=30, sock_read=60)
-        scan_requested_at = int(time.time())
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
-                if response.status in (200, 201):
-                    payload = await response.json()
-                    analysis_id = payload.get("data", {}).get("id")
-                elif response.status == 409:
-                    details = (await response.text())[:500]
-                    print(
-                        f"[VirusTotal] File already exists (HTTP 409): file={file_name or 'upload.bin'}, "
-                        f"sha256={file_hash}, details={details}. Requesting re-analysis.",
-                        flush=True,
-                    )
-                    scan_requested_at = int(time.time())
-                    async with session.post(
-                        f"https://www.virustotal.com/api/v3/files/{file_hash}/analyse",
-                        headers=headers,
-                    ) as rescan_response:
-                        if rescan_response.status not in (200, 201):
-                            rescan_details = (await rescan_response.text())[:500]
-                            print(
-                                f"[VirusTotal] Re-analysis request failed: HTTP {rescan_response.status}: "
-                                f"{rescan_details}",
-                                flush=True,
-                            )
-                            return f"error_rescan_{rescan_response.status}"
-                        payload = await rescan_response.json()
-                        analysis_id = payload.get("data", {}).get("id")
-                        print(
-                            f"[VirusTotal] Re-analysis requested successfully: sha256={file_hash}, "
-                            f"analysis_id={analysis_id}",
-                            flush=True,
-                        )
-                else:
-                    details = (await response.text())[:500]
-                    print(f"[VirusTotal] Upload failed: HTTP {response.status}: {details}", flush=True)
-                    return f"error_{response.status}"
-
-            if not analysis_id:
-                print(f"[VirusTotal] Upload/re-analysis response has no analysis ID: {str(payload)[:500]}", flush=True)
-                return "unknown"
-
-            analysis_url = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
-            for attempt in range(1, 13):
-                await asyncio.sleep(5)
-                async with session.get(analysis_url, headers=headers) as response:
-                    if response.status == 429:
-                        retry_after = response.headers.get("Retry-After", "unknown")
-                        details = (await response.text())[:300]
-                        print(
-                            f"[VirusTotal] Polling rate limited (HTTP 429), attempt={attempt}/12, "
-                            f"retry_after={retry_after}, details={details}",
-                            flush=True,
-                        )
-                        return "error_429"
-                    if response.status != 200:
-                        details = (await response.text())[:500]
-                        print(
-                            f"[VirusTotal] Analysis polling failed: HTTP {response.status}, "
-                            f"attempt={attempt}/12: {details}",
-                            flush=True,
-                        )
-                        return f"error_{response.status}"
-                    result = await response.json()
-
-                attributes = result.get("data", {}).get("attributes", {})
-                status = attributes.get("status", "unknown")
-                if status == "completed":
-                    stats = attributes.get("stats", {})
-                    verdict = {
-                        "malicious": int(stats.get("malicious", 0)),
-                        "suspicious": int(stats.get("suspicious", 0)),
-                    }
-                    print(
-                        f"[VirusTotal] Scan completed: file={file_name or 'upload.bin'}, "
-                        f"size={len(file_content)}, attempts={attempt}, "
-                        f"malicious={verdict['malicious']}, suspicious={verdict['suspicious']}",
-                        flush=True,
-                    )
-                    return verdict
-
-                print(
-                    f"[VirusTotal] Analysis still pending: file={file_name or 'upload.bin'}, "
-                    f"status={status}, attempt={attempt}/12",
-                    flush=True,
-                )
-
-            print(
-                f"[VirusTotal] Analysis timeout after 1 minute: file={file_name or 'upload.bin'}, "
-                f"analysis_id={analysis_id}. Checking whether the file report was refreshed.",
-                flush=True,
-            )
-            # Резервный путь: GET /files/{sha256}. Используем отчёт только если
-            # VirusTotal обновил дату анализа после нашего запроса на сканирование.
-            async with session.get(
-                f"https://www.virustotal.com/api/v3/files/{file_hash}",
-                headers=headers,
-            ) as report_response:
-                if report_response.status == 200:
-                    report_payload = await report_response.json()
-                    report_attrs = report_payload.get("data", {}).get("attributes", {})
-                    report_date = int(report_attrs.get("last_analysis_date") or 0)
-                    if report_date >= scan_requested_at:
-                        report_stats = report_attrs.get("last_analysis_stats", {})
-                        verdict = {
-                            "malicious": int(report_stats.get("malicious", 0)),
-                            "suspicious": int(report_stats.get("suspicious", 0)),
-                            "analysis_date": report_date,
-                        }
-                        print(
-                            f"[VirusTotal] Fresh file report found after polling timeout: "
-                            f"last_analysis_date={report_date}, malicious={verdict['malicious']}, "
-                            f"suspicious={verdict['suspicious']}",
-                            flush=True,
-                        )
-                        return verdict
-                    print(
-                        f"[VirusTotal] File report is stale: last_analysis_date={report_date}, "
-                        f"scan_requested_at={scan_requested_at}. Not using old verdict.",
-                        flush=True,
-                    )
-                else:
-                    report_details = (await report_response.text())[:400]
-                    print(
-                        f"[VirusTotal] Fallback file report failed: HTTP {report_response.status}: "
-                        f"{report_details}",
-                        flush=True,
-                    )
-            return "pending"
-    except Exception as exc:
-        print(f"[VirusTotal] Scan exception: {type(exc).__name__}: {exc}", flush=True)
-        return "error"
 
 
 async def check_bot_permissions(chat_id):
@@ -1318,10 +1164,6 @@ async def command_help(message):
         "Выявляют подозрительные сообщения, мошеннические ссылки и попытки фишинга.\n"
         "/включитьантискам; /выключитьантискам.\n"
         "/включитьантифишинг; /выключитьантифишинг.\n\n"
-        "<b>📁 Проверка файлов (VirusTotal)</b>\n"
-        "Отправленные в чат файлы могут проверяться через VirusTotal на известные угрозы. Для работы нужен API-ключ VirusTotal в настройках хостинга.\n"
-        "/включитьантивирус или /onmalware — включить.\n"
-        "/выключитьантивирус или /offmalware — выключить.\n\n"
         "<b>📷 Защита от QR-фишинга</b>\n"
         "Проверяет QR-коды на изображениях и выявляет подозрительные ссылки.\n"
         "/включитьqrзащиту или /onqr — включить.\n"
@@ -1400,8 +1242,6 @@ register_toggle(["включитьантискам", "onscam"], "antiscam", True
 register_toggle(["выключитьантискам", "offscam"], "antiscam", False, "анти-скам")
 register_toggle(["включитьантифишинг", "onphishing"], "antiphishing", True, "анти-фишинг")
 register_toggle(["выключитьантифишинг", "offphishing"], "antiphishing", False, "анти-фишинг")
-register_toggle(["включитьантивирус", "onmalware"], "antimalware", True, "проверка файлов VirusTotal")
-register_toggle(["выключитьантивирус", "offmalware"], "antimalware", False, "проверка файлов VirusTotal")
 register_toggle(["включитьqrзащиту", "onqr"], "antqr", True, "анти-QR-фишинг")
 register_toggle(["выключитьqrзащиту", "offqr"], "antqr", False, "анти-QR-фишинг")
 register_toggle(["включитьповторныйвход", "onreentry"], "reentry_protection", True, "защита от повторного входа")
@@ -1638,50 +1478,7 @@ async def all_messages_handler(message: types.Message):
             await message.answer("🚨 QR-код содержит ссылку, похожую на фишинговую. Изображение удалено.")
             return
 
-    if message.document:
-        malware_enabled = bool(settings.get("antimalware", False))
-        print(
-            f"[VirusTotal] Document received: chat={message.chat.id}, user={user_id}, "
-            f"file={message.document.file_name}, size={message.document.file_size}, enabled={malware_enabled}",
-            flush=True,
-        )
-        if malware_enabled:
-            scan = await scan_file_with_virustotal(message.document.file_id, message.document.file_name)
-            if isinstance(scan, dict):
-                if scan["malicious"] > 0 or scan["suspicious"] > 0:
-                    try:
-                        await message.delete()
-                    except Exception as exc:
-                        print(f"[VirusTotal] Could not delete flagged file: {exc}", flush=True)
-                    increment_stat(message.chat.id, "malware_triggers")
-                    change_reputation(message.chat.id, user_id, -10, "malware_file")
-                    await message.answer(
-                        f"🦠 VirusTotal обнаружил угрозы в файле "
-                        f"(опасных оценок: {scan['malicious']}, подозрительных: {scan['suspicious']}). Файл удалён."
-                    )
-                else:
-                    await message.reply(
-                        "✅ Проверка VirusTotal завершена: на данный момент вредоносных и подозрительных "
-                        "оценок не обнаружено. Это не гарантирует абсолютную безопасность файла."
-                    )
-                return
-            if scan == "not_configured":
-                print("[VirusTotal] Scan skipped: VIRUSTOTAL_API_KEY is empty.", flush=True)
-                await message.reply("⚠️ Антивирус включён, но VIRUSTOTAL_API_KEY не задан. Файл не проверен.")
-            elif scan == "too_large":
-                await message.reply("⚠️ Файл не проверен: превышен лимит VirusTotal в 32 МБ.")
-            elif scan == "pending":
-                await message.reply("⚠️ VirusTotal не завершил проверку вовремя. Файл не подтверждён как безопасный.")
-            elif isinstance(scan, str) and scan.startswith("error"):
-                await message.reply(f"⚠️ Не удалось проверить файл через VirusTotal ({scan}).")
-            else:
-                await message.reply("⚠️ Не удалось получить результат проверки VirusTotal. Файл не подтверждён как безопасный.")
-        else:
-            print(f"[VirusTotal] Scan skipped: antimalware disabled for chat={message.chat.id}", flush=True)
-        return
-
-    # Администраторы пропускают обычные модерационные проверки,
-    # но документы уже прошли антивирусную проверку выше.
+    # Администраторы пропускают обычные модерационные проверки.
     if sender_is_admin:
         return
 
