@@ -35,6 +35,7 @@ SETTINGS_FILE = "chat_settings.json"
 CHATS_FILE = "known_chats.json"
 ADMIN_MUTES_FILE = "admin_mutes.json"
 REPUTATION_FILE = "reputation.json"
+HELP_QUESTIONS_FILE = "help_questions.json"
 REENTRY_FILE = "reentry_history.json"
 VIRUSTOTAL_API_KEY = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
 
@@ -69,6 +70,7 @@ chat_settings = load_json(SETTINGS_FILE)
 known_chats = load_json(CHATS_FILE)
 admin_mutes = load_json(ADMIN_MUTES_FILE)
 reputation_data = load_json(REPUTATION_FILE)
+help_questions = load_json(HELP_QUESTIONS_FILE)
 reentry_data = load_json(REENTRY_FILE)
 
 DEFAULT_SETTINGS = {
@@ -85,6 +87,7 @@ DEFAULT_SETTINGS = {
     "context_moderation": True,
     "ad_detection": True,
     "moderator_assistant": True,
+    "help_assistant": True,
     "reputation": True,
     "chat_control": {"mode": "open", "permissions": None, "expires_at": None},
     "rules": "Правила этого чата пока не добавлены. Администратор может установить их командой /правила текст правил.",
@@ -926,6 +929,219 @@ async def command_start(message):
     )
 
 
+
+HELP_QUESTION_HINTS = (
+    "как ", "почему ", "зачем ", "что делать", "кто знает", "подскажите",
+    "помогите", "не работает", "не получается", "как исправить", "в чем проблема",
+    "что означает", "кто может объяснить", "есть решение",
+)
+HELP_STOP_WORDS = {
+    "это", "как", "что", "где", "когда", "почему", "зачем", "кто", "может",
+    "мне", "меня", "уже", "или", "для", "при", "под", "над", "если", "есть",
+    "так", "вот", "там", "тут", "просто", "пожалуйста", "ребят", "ребята",
+    "подскажите", "помогите", "сделать", "делать", "будет", "чтобы", "чем",
+}
+
+
+def help_tokens(value):
+    words = re.findall(r"[a-zа-яё0-9_]{3,}", (value or "").lower())
+    return {word for word in words if word not in HELP_STOP_WORDS}
+
+
+def is_help_question(text):
+    lowered = (text or "").strip().lower()
+    if len(lowered) < 12 or lowered.startswith("/"):
+        return False
+    if any(hint in lowered for hint in HELP_QUESTION_HINTS):
+        return True
+    return "?" in lowered and bool(re.search(
+        r"\b(как|почему|зачем|что|где|когда|кто|какой|какая|какие|сколько|можно|ли)\b",
+        lowered,
+    ))
+
+
+def persist_help_questions():
+    # Не даём файлу бесконечно расти: храним последние 100 вопросов.
+    if len(help_questions) > 100:
+        ordered = sorted(
+            help_questions.items(),
+            key=lambda item: int(item[1].get("created_at", 0)),
+            reverse=True,
+        )[:100]
+        help_questions.clear()
+        help_questions.update(dict(ordered))
+    save_json(HELP_QUESTIONS_FILE, help_questions)
+
+
+async def remind_unanswered_question(key):
+    await asyncio.sleep(600)
+    item = help_questions.get(key)
+    if not item or item.get("answered") or item.get("reminded"):
+        return
+    try:
+        sent = await bot.send_message(
+            int(item["chat_id"]),
+            "⏳ На этот вопрос пока не нашли подходящий ответ. Если знаете решение — ответьте на исходное сообщение.",
+            reply_to_message_id=int(item["message_id"]),
+        )
+        item["reminded"] = True
+        item["reminder_message_id"] = sent.message_id
+        persist_help_questions()
+    except Exception as exc:
+        print(f"Не удалось напомнить о вопросе {key}: {exc}")
+
+
+async def track_help_message(message: types.Message):
+    if not message.from_user or message.from_user.is_bot:
+        return
+    text = message.text or message.caption or ""
+    if not text.strip() or text.startswith("/"):
+        return
+    settings = settings_for(message.chat.id)
+    if not settings.get("help_assistant", True):
+        return
+
+    # Сначала определяем новый вопрос и сохраняем его для последующего сопоставления.
+    if is_help_question(text):
+        key = f"{message.chat.id}:{message.message_id}"
+        help_questions[key] = {
+            "chat_id": message.chat.id,
+            "message_id": message.message_id,
+            "author_id": message.from_user.id,
+            "author_name": message.from_user.full_name,
+            "text": text[:1200],
+            "tokens": sorted(help_tokens(text)),
+            "created_at": int(time.time()),
+            "answered": False,
+            "reminded": False,
+            "votes": [],
+        }
+        persist_help_questions()
+        asyncio.create_task(remind_unanswered_question(key))
+        return
+
+    # Ищем свежий открытый вопрос в этом чате.
+    now = int(time.time())
+    candidates = []
+    for key, question in list(help_questions.items()):
+        if int(question.get("chat_id", 0)) != message.chat.id:
+            continue
+        if question.get("answered") or now - int(question.get("created_at", 0)) > 1800:
+            continue
+        if int(question.get("author_id", 0)) == message.from_user.id:
+            continue
+        score = 0
+        replied_to = message.reply_to_message
+        if replied_to and replied_to.message_id == int(question.get("message_id", -1)):
+            score = 10
+        else:
+            q_tokens = set(question.get("tokens", []))
+            a_tokens = help_tokens(text)
+            overlap = q_tokens & a_tokens
+            if len(overlap) >= 2:
+                score = len(overlap) / max(1, min(len(q_tokens), len(a_tokens)))
+        if score >= 0.30:
+            candidates.append((score, key, question))
+
+    if not candidates:
+        return
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    score, key, question = candidates[0]
+    # Для автоматического сопоставления без Reply требуем более высокий порог.
+    if score < 0.45:
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="👍 Помогло",
+            callback_data=f"help_yes:{question['chat_id']}:{question['message_id']}:{message.message_id}",
+        ),
+        InlineKeyboardButton(
+            text="👎 Не помогло",
+            callback_data=f"help_no:{question['chat_id']}:{question['message_id']}:{message.message_id}",
+        ),
+    ]])
+    try:
+        await message.reply(
+            "💡 Возможно, это ответ на вопрос выше. Автор вопроса может подтвердить, помогло ли решение.",
+            reply_markup=keyboard,
+        )
+        question["candidate_answer_id"] = message.message_id
+        question["candidate_user_id"] = message.from_user.id
+        question["candidate_score"] = round(score, 2)
+        question["candidate_seen_at"] = now
+        persist_help_questions()
+    except Exception as exc:
+        print(f"Не удалось предложить оценить ответ: {exc}")
+
+
+@dp.callback_query(F.data.startswith("help_yes:"))
+async def help_answer_yes_callback(callback: types.CallbackQuery):
+    try:
+        _, chat_text, question_text, answer_text = callback.data.split(":", 3)
+        chat_id, question_id, answer_id = int(chat_text), int(question_text), int(answer_text)
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось распознать ответ.", show_alert=True)
+        return
+    key = f"{chat_id}:{question_id}"
+    question = help_questions.get(key)
+    if not question or callback.from_user.id != int(question.get("author_id", 0)):
+        await callback.answer("Подтвердить ответ может только автор вопроса.", show_alert=True)
+        return
+    if question.get("answered"):
+        await callback.answer("Ответ уже оценён.")
+        return
+    if int(question.get("candidate_answer_id", -1)) != answer_id:
+        await callback.answer("Этот ответ больше не активен.", show_alert=True)
+        return
+    helper_id = int(question.get("candidate_user_id", 0))
+    if helper_id == callback.from_user.id or helper_id <= 0:
+        await callback.answer("Нельзя оценить собственный ответ.", show_alert=True)
+        return
+    question["answered"] = True
+    question["accepted_answer_id"] = answer_id
+    question["accepted_by"] = callback.from_user.id
+    question["accepted_at"] = int(time.time())
+    change_reputation(chat_id, helper_id, 2, "helpful_answer")
+    persist_help_questions()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.answer("Спасибо! Автор ответа получил +2 к репутации.")
+    try:
+        await bot.send_message(chat_id, "✅ Ответ отмечен как полезный. Автор ответа получил +2 к репутации.")
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data.startswith("help_no:"))
+async def help_answer_no_callback(callback: types.CallbackQuery):
+    try:
+        _, chat_text, question_text, answer_text = callback.data.split(":", 3)
+        chat_id, question_id, answer_id = int(chat_text), int(question_text), int(answer_text)
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось распознать ответ.", show_alert=True)
+        return
+    key = f"{chat_id}:{question_id}"
+    question = help_questions.get(key)
+    if not question or callback.from_user.id != int(question.get("author_id", 0)):
+        await callback.answer("Оценить ответ может только автор вопроса.", show_alert=True)
+        return
+    if int(question.get("candidate_answer_id", -1)) != answer_id:
+        await callback.answer("Этот ответ больше не активен.", show_alert=True)
+        return
+    question.pop("candidate_answer_id", None)
+    question.pop("candidate_user_id", None)
+    question.pop("candidate_score", None)
+    persist_help_questions()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.answer("Понял. Этот ответ не будет засчитан.")
+
+
 async def command_help(message):
     await message.reply(
         "📋 <b>Команды бота</b>\n\n"
@@ -1196,6 +1412,7 @@ async def all_messages_handler(message: types.Message):
         return
     remember_chat(message.chat)
     remember_user(message.from_user)
+    await track_help_message(message)
     if message.from_user and await is_admin(message.chat.id, message.from_user.id):
         return
     if not message.from_user or message.from_user.is_bot:
