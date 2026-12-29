@@ -118,6 +118,7 @@ DEFAULT_SETTINGS = {
 
 # Временные данные в памяти процесса.
 message_history = defaultdict(lambda: deque(maxlen=30))
+short_message_history = defaultdict(lambda: deque(maxlen=20))
 join_history = defaultdict(lambda: deque(maxlen=30))
 raid_until = defaultdict(float)
 pending_verifications = {}
@@ -271,6 +272,20 @@ def flood_content_key(message: types.Message):
 
     # Остальные типы сообщений без стабильного идентификатора не сравниваем.
     return None
+
+
+def is_short_message_flood(chat_id, user_id, text):
+    """Detect rapid bursts of short text even when every message contains different letters."""
+    compact = re.sub(r"\s+", "", text or "")
+    if not compact or len(compact) > 3 or not any(char.isalnum() for char in compact):
+        return False
+
+    now = time.monotonic()
+    history = short_message_history[(chat_id, user_id)]
+    while history and now - history[0] > 10:
+        history.popleft()
+    history.append(now)
+    return len(history) >= 5  # 5 short messages within 10 seconds
 
 
 def similar_to_recent(chat_id, user_id, content_key):
@@ -1545,13 +1560,20 @@ async def all_messages_handler(message: types.Message):
         )
 
     flood_key = flood_content_key(message)
-    if settings.get("antiflood", True) and flood_key and similar_to_recent(message.chat.id, user_id, flood_key):
+    short_flood = is_short_message_flood(message.chat.id, user_id, text)
+    repeated_flood = bool(flood_key and similar_to_recent(message.chat.id, user_id, flood_key))
+    if settings.get("antiflood", True) and (short_flood or repeated_flood):
         try:
             await message.delete()
             increment_stat(message.chat.id, "deletions")
         except Exception:
             pass
         increment_stat(message.chat.id, "antiflood_triggers")
+        print(
+            f"[AntiFlood] Triggered: chat={message.chat.id}, user={user_id}, "
+            f"reason={'short-message burst' if short_flood else 'repeated content'}",
+            flush=True,
+        )
         try:
             await apply_mute(message.chat.id, user_id, 5)
             await message.answer(f"🔇 {message.from_user.full_name}, обнаружен флуд. Мут на 5 минут.")
