@@ -4,6 +4,7 @@ import json
 import html
 import asyncio
 import time
+from urllib.parse import urlparse
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -62,6 +63,9 @@ DEFAULT_SETTINGS = {
     "anticaps": True,
     "antiraid": False,
     "verification": False,
+    "antiscam": True,
+    "antiphishing": True,
+    "chat_control": {"mode": "open", "permissions": None, "expires_at": None},
     "rules": "Правила этого чата пока не добавлены. Администратор может установить их командой /правила текст правил.",
 }
 
@@ -266,6 +270,126 @@ def no_send_permissions():
         can_add_web_page_previews=False,
     )
 
+
+
+CHAT_PERMISSION_FIELDS = (
+    "can_send_messages", "can_send_audios", "can_send_documents",
+    "can_send_photos", "can_send_videos", "can_send_video_notes",
+    "can_send_voice_notes", "can_send_polls", "can_send_other_messages",
+    "can_add_web_page_previews", "can_change_info", "can_invite_users",
+    "can_pin_messages", "can_manage_topics",
+)
+
+
+def chat_permissions_snapshot(permissions):
+    if not permissions:
+        return {}
+    return {
+        field: getattr(permissions, field)
+        for field in CHAT_PERMISSION_FIELDS
+        if getattr(permissions, field, None) is not None
+    }
+
+
+async def set_chat_lock(chat_id, mode, duration=None):
+    settings = settings_for(chat_id)
+    control = settings.setdefault("chat_control", {"mode": "open", "permissions": None, "expires_at": None})
+    if control.get("mode") == "open" or not control.get("permissions"):
+        chat = await bot.get_chat(chat_id)
+        control["permissions"] = chat_permissions_snapshot(chat.permissions)
+    control["mode"] = mode
+    control["expires_at"] = time.time() + duration.total_seconds() if duration else None
+    save_json(SETTINGS_FILE, chat_settings)
+    await bot.set_chat_permissions(chat_id, permissions=no_send_permissions())
+
+
+async def unlock_chat(chat_id, automatic=False):
+    settings = settings_for(chat_id)
+    control = settings.get("chat_control", {})
+    if control.get("mode", "open") == "open":
+        return False
+    saved = control.get("permissions")
+    permissions = ChatPermissions(**saved) if saved else full_permissions()
+    await bot.set_chat_permissions(chat_id, permissions=permissions)
+    settings["chat_control"] = {"mode": "open", "permissions": None, "expires_at": None}
+    save_json(SETTINGS_FILE, chat_settings)
+    if automatic:
+        try:
+            await bot.send_message(chat_id, "🔊 Режим тишины завершён. Чат снова открыт для сообщений.")
+        except Exception:
+            pass
+    return True
+
+
+async def restore_expired_chat_controls():
+    while True:
+        now = time.time()
+        for chat_id, settings in list(chat_settings.items()):
+            control = settings.get("chat_control", {}) if isinstance(settings, dict) else {}
+            if control.get("mode") == "quiet" and control.get("expires_at") and float(control["expires_at"]) <= now:
+                try:
+                    await unlock_chat(int(chat_id), automatic=True)
+                except Exception as exc:
+                    print(f"Не удалось автоматически открыть чат {chat_id}: {exc}")
+        await asyncio.sleep(10)
+
+
+SCAM_PATTERNS = (
+    r"гарантированн\w*\s+(?:доход|прибыл|заработ)",
+    r"(?:удвою|удвоим|умножу)\s+(?:деньги|депозит|сумм)",
+    r"(?:введи|отправь|пришли)\s+(?:свою?\s+)?(?:seed phrase|сид[- ]?фраз|секретн\w* ключ)",
+    r"(?:оплатить|оплати|внеси)\s+(?:комисс|налог)\s+(?:для|чтобы)\s+(?:вывод|получ)",
+    r"(?:забери|получи)\s+(?:свой\s+)?(?:бесплатн\w*\s+)?(?:приз|подарок)\s+.{0,50}(?:перевод|оплат|кошел)",
+)
+
+BRAND_DOMAINS = {
+    "telegram": {"telegram.org", "t.me", "telegram.me"},
+    "steam": {"steampowered.com", "steamcommunity.com", "steam.com"},
+    "discord": {"discord.com", "discord.gg", "discordapp.com"},
+    "google": {"google.com", "accounts.google.com"},
+    "microsoft": {"microsoft.com", "live.com", "login.microsoftonline.com"},
+}
+
+
+def message_urls(message):
+    found = []
+    for entity in (message.entities or []) + (message.caption_entities or []):
+        if entity.type == "text_link" and entity.url:
+            found.append(entity.url)
+        elif entity.type == "url":
+            source = message.text or message.caption or ""
+            found.append(source[entity.offset:entity.offset + entity.length])
+    source = (message.text or "") + " " + (message.caption or "")
+    found.extend(re.findall(r"(?:https?://|www\.)[^\s<>]+", source, flags=re.IGNORECASE))
+    return list(dict.fromkeys(found))
+
+
+def suspicious_phishing_url(url):
+    candidate = url if "://" in url else "https://" + url
+    try:
+        host = (urlparse(candidate).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return True
+    if not host or host.startswith("xn--") or ".xn--" in host:
+        return True
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    for brand, trusted in BRAND_DOMAINS.items():
+        if brand in host and not any(host == domain or host.endswith("." + domain) for domain in trusted):
+            return True
+        if any(brand in label and label != brand for label in labels[:-1]):
+            return True
+    return False
+
+
+def looks_like_scam(text):
+    lowered = (text or "").lower()
+    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for pattern in SCAM_PATTERNS)
+
+
+def looks_like_phishing(message):
+    return any(suspicious_phishing_url(url) for url in message_urls(message))
 
 
 # Сохраняем исходные права администраторов, временно разжалованных из-за мута.
@@ -580,6 +704,9 @@ async def command_help(message):
         "<b>Анти-рейд:</b> /включитьантирейд или /onraid; /выключитьантирейд или /offraid.\n"
         "<b>Анти-флуд:</b> /включитьантифлуд или /onflood; /выключитьантифлуд или /offflood.\n"
         "<b>Анти-капс:</b> /включитькапс или /oncaps; /выключитькапс или /offcaps.\n"
+        "<b>Режим чата:</b> /тишина 10m — временно закрыть; /закрытьчат — закрыть до ручного открытия; /открытьчат — открыть.\n"
+        "<b>Анти-скам:</b> /включитьантискам, /выключитьантискам.\n"
+        "<b>Анти-фишинг:</b> /включитьантифишинг, /выключитьантифишинг.\n"
         "<b>Проверка новичков:</b> /включитьпроверку или /onverify; /выключитьпроверку или /offverify.\n"
         "<b>Правила:</b> /правила или /rules — показать; /правила текст правил — установить.\n"
         "<b>Статистика:</b> /статистика или /stats.\n\n"
@@ -620,6 +747,55 @@ register_toggle(["включитькапс", "oncaps"], "anticaps", True, "ка�
 register_toggle(["выключитькапс", "offcaps"], "anticaps", False, "капс-контроль")
 register_toggle(["включитьпроверку", "onverify"], "verification", True, "проверка новичков")
 register_toggle(["выключитьпроверку", "offverify"], "verification", False, "проверка новичков")
+register_toggle(["включитьантискам", "onscam"], "antiscam", True, "анти-скам")
+register_toggle(["выключитьантискам", "offscam"], "antiscam", False, "анти-скам")
+register_toggle(["включитьантифишинг", "onphishing"], "antiphishing", True, "анти-фишинг")
+register_toggle(["выключитьантифишинг", "offphishing"], "antiphishing", False, "анти-фишинг")
+
+
+@dp.message(Command("тишина", "quiet"))
+async def quiet_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    duration = timedelta(minutes=10)
+    label = "10 мин."
+    for part in (message.text or "").split()[1:]:
+        parsed, parsed_label = parse_duration(part)
+        if parsed:
+            duration, label = parsed, parsed_label
+            break
+    if duration.total_seconds() < 30:
+        await message.reply("Минимальная длительность режима тишины — 30 секунд.")
+        return
+    try:
+        await set_chat_lock(message.chat.id, "quiet", duration)
+        await message.reply(f"🤫 Режим тишины включён на {label}. Администраторы смогут продолжать общение, чат откроется автоматически.")
+    except Exception as exc:
+        await message.reply(f"Не удалось включить режим тишины: {exc}")
+
+
+@dp.message(Command("закрытьчат", "closechat"))
+async def close_chat_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    try:
+        await set_chat_lock(message.chat.id, "closed")
+        await message.reply("🔒 Чат закрыт для обычных участников. Администраторы могут писать. Чтобы открыть чат, используй /открытьчат.")
+    except Exception as exc:
+        await message.reply(f"Не удалось закрыть чат: {exc}")
+
+
+@dp.message(Command("открытьчат", "openchat"))
+async def open_chat_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    try:
+        if await unlock_chat(message.chat.id):
+            await message.reply("🔓 Чат открыт. Исходные разрешения восстановлены.")
+        else:
+            await message.reply("Чат уже открыт.")
+    except Exception as exc:
+        await message.reply(f"Не удалось открыть чат: {exc}")
 
 
 @dp.message(Command("rules", "правила"))
@@ -659,6 +835,8 @@ async def stats_handler(message: types.Message):
         f"🔠 Срабатываний анти-капса: {stats.get('anticaps_triggers', 0)}\n"
         f"🔗 Срабатываний защиты ссылок: {stats.get('link_triggers', 0)}\n"
         f"🚨 Срабатываний анти-рейда: {stats.get('antiraid_triggers', 0)}\n"
+        f"🚨 Анти-скам: {stats.get('antiscam_triggers', 0)}\n"
+        f"🎣 Анти-фишинг: {stats.get('antiphishing_triggers', 0)}\n"
         f"✅ Прошли проверку: {stats.get('verified_users', 0)}\n"
         f"🚪 Удалено за непрохождение проверки: {stats.get('verification_removed', 0)}",
         parse_mode="HTML",
@@ -778,6 +956,26 @@ async def all_messages_handler(message: types.Message):
     settings = settings_for(message.chat.id)
     user_id = message.from_user.id
 
+    if settings.get("antiphishing", True) and looks_like_phishing(message):
+        try:
+            await message.delete()
+            increment_stat(message.chat.id, "deletions")
+            increment_stat(message.chat.id, "antiphishing_triggers")
+            await message.answer("🛡 Удалена подозрительная ссылка: возможна подмена известного сайта или фишинговый домен.")
+        except Exception as exc:
+            print(f"Ошибка анти-фишинга: {exc}")
+        return
+
+    if settings.get("antiscam", True) and looks_like_scam(text):
+        try:
+            await message.delete()
+            increment_stat(message.chat.id, "deletions")
+            increment_stat(message.chat.id, "antiscam_triggers")
+            await message.answer("🚨 Сообщение похоже на мошенническое предложение и удалено. Если это ошибка, обратись к администратору.")
+        except Exception as exc:
+            print(f"Ошибка анти-скама: {exc}")
+        return
+
     if settings.get("block_links", True) and is_link_message(message):
         try:
             await message.delete()
@@ -827,7 +1025,7 @@ async def remember_other_messages(message: types.Message):
 async def notify_chats_about_restart():
     notice = (
         "🔄 <b>Бот запущен с обновлением!</b>\n\n"
-        "Добавлены системы анти-рейда, анти-флуда и капс-контроля, "
+        "Добавлены системы анти-рейда, анти-флуда, капс-контроля, режима тишины, закрытия чата, анти-скама и анти-фишинга, "
         "проверка новых участников, статистика и настройка правил чата командами /правила и /rules.\n"
         "Настройки каждой группы сохраняются отдельно."
     )
@@ -863,6 +1061,7 @@ async def main():
     print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.")
     await notify_chats_about_restart()
     asyncio.create_task(restore_expired_admin_mutes())
+    asyncio.create_task(restore_expired_chat_controls())
     await dp.start_polling(bot)
 
 
