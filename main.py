@@ -1559,10 +1559,14 @@ async def all_messages_handler(message: types.Message):
             f"Текущий рейтинг: {get_reputation(message.chat.id, user_id)}/100. Проверьте историю нарушений.",
         )
 
-    flood_key = flood_content_key(message)
-    short_flood = is_short_message_flood(message.chat.id, user_id, text)
-    repeated_flood = bool(flood_key and similar_to_recent(message.chat.id, user_id, flood_key))
-    if settings.get("antiflood", True) and (short_flood or repeated_flood):
+    if settings.get("antiflood", True):
+        flood_key = flood_content_key(message)
+        short_flood = is_short_message_flood(message.chat.id, user_id, text)
+        repeated_flood = bool(flood_key and similar_to_recent(message.chat.id, user_id, flood_key))
+    else:
+        short_flood = False
+
+    if short_flood or repeated_flood:
         try:
             await message.delete()
             increment_stat(message.chat.id, "deletions")
