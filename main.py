@@ -4,6 +4,7 @@ import json
 import html
 import asyncio
 import time
+import io
 from urllib.parse import urlparse
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,13 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.types import ChatPermissions, InlineKeyboardMarkup, InlineKeyboardButton
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
+    np = None
 
 TOKEN = os.environ.get("BOT_TOKEN")
 PORT = int(os.environ.get("PORT", 10000))
@@ -25,6 +33,9 @@ USERS_CACHE_FILE = "users_cache.json"
 SETTINGS_FILE = "chat_settings.json"
 CHATS_FILE = "known_chats.json"
 ADMIN_MUTES_FILE = "admin_mutes.json"
+REPUTATION_FILE = "reputation.json"
+REENTRY_FILE = "reentry_history.json"
+VIRUSTOTAL_API_KEY = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
 
 LINK_REGEX = re.compile(
     r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|"
@@ -56,6 +67,8 @@ user_cache = load_json(USERS_CACHE_FILE)
 chat_settings = load_json(SETTINGS_FILE)
 known_chats = load_json(CHATS_FILE)
 admin_mutes = load_json(ADMIN_MUTES_FILE)
+reputation_data = load_json(REPUTATION_FILE)
+reentry_data = load_json(REENTRY_FILE)
 
 DEFAULT_SETTINGS = {
     "block_links": True,
@@ -65,6 +78,13 @@ DEFAULT_SETTINGS = {
     "verification": False,
     "antiscam": True,
     "antiphishing": True,
+    "antimalware": False,
+    "antqr": True,
+    "reentry_protection": True,
+    "context_moderation": True,
+    "ad_detection": True,
+    "moderator_assistant": True,
+    "reputation": True,
     "chat_control": {"mode": "open", "permissions": None, "expires_at": None},
     "rules": "Правила этого чата пока не добавлены. Администратор может установить их командой /правила текст правил.",
 }
@@ -392,6 +412,162 @@ def looks_like_phishing(message):
     return any(suspicious_phishing_url(url) for url in message_urls(message))
 
 
+
+# Дополнительные системы модерации.
+CONTEXT_BAD_WORDS = ("тварь", "мразь", "ублюдок", "дебил", "идиот", "заткнись", "сдохни", "урод")
+AD_PATTERNS = (
+    r"\b(?:купить|заказать|продам|продаю|скидка|промокод|переходи|подписывайся)\b",
+    r"\b(?:заработок|инвестиции|курс|магазин|реклама|партн[её]рство)\b",
+    r"(?:пишите|пиши|за подробностями).{0,35}(?:личк|лс|директ)",
+)
+
+
+def reputation_key(chat_id, user_id):
+    return f"{chat_id}:{user_id}"
+
+
+def get_reputation(chat_id, user_id):
+    return max(0, min(100, int(reputation_data.get(reputation_key(chat_id, user_id), {}).get("score", 50))))
+
+
+def change_reputation(chat_id, user_id, delta, reason):
+    key = reputation_key(chat_id, user_id)
+    record = reputation_data.setdefault(key, {"score": 50, "events": []})
+    record["score"] = max(0, min(100, int(record.get("score", 50)) + delta))
+    record.setdefault("events", []).append({"at": int(time.time()), "delta": delta, "reason": reason})
+    record["events"] = record["events"][-30:]
+    save_json(REPUTATION_FILE, reputation_data)
+    return record["score"]
+
+
+def classify_contextual_abuse(text):
+    lowered = (text or "").lower()
+    hits = [word for word in CONTEXT_BAD_WORDS if word in lowered]
+    directed = any(token in lowered for token in ("ты ", "тебя ", "тебе ", "@"))
+    return bool(hits and directed), hits
+
+
+def looks_like_ad(text):
+    lowered = (text or "").lower()
+    hits = sum(bool(re.search(pattern, lowered, re.IGNORECASE)) for pattern in AD_PATTERNS)
+    return hits >= 2 or (hits >= 1 and bool(LINK_REGEX.search(lowered)))
+
+
+def admin_report(chat_id, text):
+    async def send():
+        try:
+            for admin in await bot.get_chat_administrators(chat_id):
+                if not admin.user.is_bot:
+                    try:
+                        await bot.send_message(admin.user.id, text)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            print(f"Не удалось отправить отчёт модераторам: {exc}")
+    asyncio.create_task(send())
+
+
+async def scan_qr_image(file_id):
+    if cv2 is None or np is None:
+        return []
+    try:
+        stream = await bot.download(file_id)
+        raw = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
+        image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            return []
+        detector = cv2.QRCodeDetector()
+        try:
+            ok, values, _, _ = detector.detectAndDecodeMulti(image)
+            return list(dict.fromkeys(value for value in values if value)) if ok else []
+        except Exception:
+            value, _, _ = detector.detectAndDecode(image)
+            return [value] if value else []
+    except Exception as exc:
+        print(f"Ошибка QR-проверки: {exc}")
+        return []
+
+
+async def scan_file_with_virustotal(file_id, file_name):
+    if not VIRUSTOTAL_API_KEY:
+        return "not_configured"
+    try:
+        stream = await bot.download(file_id)
+        content = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
+        if len(content) > 32 * 1024 * 1024:
+            return "too_large"
+        form = aiohttp.FormData()
+        form.add_field("file", content, filename=file_name or "upload.bin", content_type="application/octet-stream")
+        headers = {"x-apikey": VIRUSTOTAL_API_KEY}
+        timeout = aiohttp.ClientTimeout(total=90)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post("https://www.virustotal.com/api/v3/files", headers=headers, data=form) as response:
+                if response.status not in (200, 201):
+                    return f"error_{response.status}"
+                payload = await response.json()
+            analysis_id = payload.get("data", {}).get("id")
+            if not analysis_id:
+                return "unknown"
+            await asyncio.sleep(4)
+            async with session.get(f"https://www.virustotal.com/api/v3/analyses/{analysis_id}", headers=headers) as response:
+                if response.status != 200:
+                    return f"error_{response.status}"
+                result = await response.json()
+            stats = result.get("data", {}).get("attributes", {}).get("stats", {})
+            return {"malicious": int(stats.get("malicious", 0)), "suspicious": int(stats.get("suspicious", 0))}
+    except Exception as exc:
+        print(f"VirusTotal scan error: {exc}")
+        return "error"
+
+
+async def check_bot_permissions(chat_id):
+    me = await bot.get_me()
+    member = await bot.get_chat_member(chat_id, me.id)
+    if member.status not in ("administrator", "creator"):
+        return ["Бот не является администратором."]
+    required = {"can_delete_messages": "удаление сообщений", "can_restrict_members": "муты и баны"}
+    return [label for field, label in required.items() if not getattr(member, field, False)]
+
+
+@dp.message(Command("reputation", "репутация"))
+async def reputation_handler(message: types.Message):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Команда доступна в группе.")
+        return
+    target = message.reply_to_message.from_user.id if message.reply_to_message and message.reply_to_message.from_user else None
+    if not target:
+        args = (message.text or "").split()
+        target = int(args[1]) if len(args) > 1 and args[1].isdigit() else (message.from_user.id if message.from_user else None)
+    if not target:
+        await message.reply("Ответь на сообщение пользователя или укажи его ID.")
+        return
+    score = get_reputation(message.chat.id, target)
+    label = "Высокое доверие" if score >= 75 else "Обычная репутация" if score >= 40 else "Повышенный риск"
+    await message.reply(f"🧭 Репутация <code>{target}</code>: <b>{score}/100</b>\n{label}", parse_mode="HTML")
+
+
+@dp.message(Command("topreputation", "топрепутации"))
+async def reputation_top_handler(message: types.Message):
+    if message.chat.type not in ("group", "supergroup"):
+        return
+    prefix = f"{message.chat.id}:"
+    rows = [(int(key[len(prefix):]), int(value.get("score", 50))) for key, value in reputation_data.items() if key.startswith(prefix)]
+    rows.sort(key=lambda item: item[1], reverse=True)
+    lines = ["🏆 <b>Топ репутации</b>"] + [f'{i}. <a href="tg://user?id={uid}">Участник {uid}</a> — {score}/100' for i, (uid, score) in enumerate(rows[:10], 1)]
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("правабота", "botpermissions"))
+async def bot_permissions_handler(message: types.Message):
+    if not await require_admin(message):
+        return
+    try:
+        missing = await check_bot_permissions(message.chat.id)
+        await message.reply("⚠️ Не хватает прав:\n• " + "\n• ".join(missing) if missing else "✅ Основные права бота на модерацию проверены.")
+    except Exception as exc:
+        await message.reply(f"Не удалось проверить права бота: {exc}")
+
+
 # Сохраняем исходные права администраторов, временно разжалованных из-за мута.
 ADMIN_RIGHT_FIELDS = (
     "is_anonymous",
@@ -621,6 +797,17 @@ async def on_new_member(event: types.ChatMemberUpdated):
         return
     user = event.new_chat_member.user
     remember_chat(chat)
+    reentry_key = f"{chat.id}:{user.id}"
+    prior = reentry_data.get(reentry_key, {})
+    if settings_for(chat.id).get("reentry_protection", True) and prior.get("banned"):
+        try:
+            await bot.ban_chat_member(chat.id, user.id)
+            admin_report(chat.id, f"🛡 Повторный вход заблокирован: ранее забаненный аккаунт {user.id} снова появился.")
+            return
+        except Exception as exc:
+            print(f"Не удалось повторно заблокировать {user.id}: {exc}")
+    if settings_for(chat.id).get("reentry_protection", True) and prior.get("left_at") and time.time() - float(prior["left_at"]) < 3600:
+        admin_report(chat.id, f"⚠️ Пользователь {user.id} вернулся менее чем через час после выхода.")
     remember_user(user)
     increment_stat(chat.id, "new_members")
 
@@ -644,6 +831,20 @@ async def on_new_member(event: types.ChatMemberUpdated):
 @dp.chat_member()
 async def chat_member_handler(event: types.ChatMemberUpdated):
     await on_new_member(event)
+
+
+@dp.chat_member()
+async def record_member_leave(event: types.ChatMemberUpdated):
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    if old_status in ("member", "restricted") and new_status in ("left", "kicked"):
+        uid = event.new_chat_member.user.id
+        key = f"{event.chat.id}:{uid}"
+        record = reentry_data.setdefault(key, {})
+        record["left_at"] = int(time.time())
+        if new_status == "kicked":
+            record["banned"] = True
+        save_json(REENTRY_FILE, reentry_data)
 
 
 @dp.my_chat_member()
@@ -707,6 +908,8 @@ async def command_help(message):
         "<b>Режим чата:</b> /тишина 10m — временно закрыть; /закрытьчат — закрыть до ручного открытия; /открытьчат — открыть.\n"
         "<b>Анти-скам:</b> /включитьантискам, /выключитьантискам.\n"
         "<b>Анти-фишинг:</b> /включитьантифишинг, /выключитьантифишинг.\n"
+        "<b>Новые системы:</b> /включитьантивирус, /включитьqrзащиту, /включитьповторныйвход, /включитьконтекст, /включитьрекламу, /включитьпомощника, /включитьрепутацию.\\n"
+        "<b>Репутация:</b> /репутация, /топрепутации; /правабота — проверка разрешений.\\n"
         "<b>Проверка новичков:</b> /включитьпроверку или /onverify; /выключитьпроверку или /offverify.\n"
         "<b>Правила:</b> /правила или /rules — показать; /правила текст правил — установить.\n"
         "<b>Статистика:</b> /статистика или /stats.\n\n"
@@ -751,6 +954,20 @@ register_toggle(["включитьантискам", "onscam"], "antiscam", True
 register_toggle(["выключитьантискам", "offscam"], "antiscam", False, "анти-скам")
 register_toggle(["включитьантифишинг", "onphishing"], "antiphishing", True, "анти-фишинг")
 register_toggle(["выключитьантифишинг", "offphishing"], "antiphishing", False, "анти-фишинг")
+register_toggle(["включитьантивирус", "onmalware"], "antimalware", True, "проверка файлов VirusTotal")
+register_toggle(["выключитьантивирус", "offmalware"], "antimalware", False, "проверка файлов VirusTotal")
+register_toggle(["включитьqrзащиту", "onqr"], "antqr", True, "анти-QR-фишинг")
+register_toggle(["выключитьqrзащиту", "offqr"], "antqr", False, "анти-QR-фишинг")
+register_toggle(["включитьповторныйвход", "onreentry"], "reentry_protection", True, "защита от повторного входа")
+register_toggle(["выключитьповторныйвход", "offreentry"], "reentry_protection", False, "защита от повторного входа")
+register_toggle(["включитьконтекст", "oncontext"], "context_moderation", True, "контекстная модерация")
+register_toggle(["выключитьконтекст", "offcontext"], "context_moderation", False, "контекстная модерация")
+register_toggle(["включитьрекламу", "onads"], "ad_detection", True, "определение рекламы")
+register_toggle(["выключитьрекламу", "offads"], "ad_detection", False, "определение рекламы")
+register_toggle(["включитьпомощника", "onassistant"], "moderator_assistant", True, "помощник модератора")
+register_toggle(["выключитьпомощника", "offassistant"], "moderator_assistant", False, "помощник модератора")
+register_toggle(["включитьрепутацию", "onreputation"], "reputation", True, "система репутации")
+register_toggle(["выключитьрепутацию", "offreputation"], "reputation", False, "система репутации")
 
 
 @dp.message(Command("тишина", "quiet"))
@@ -867,6 +1084,8 @@ async def ban_handler(message: types.Message):
         return
     try:
         await bot.ban_chat_member(message.chat.id, user_id)
+        reentry_data[f"{message.chat.id}:{user_id}"] = {"banned": True, "at": int(time.time())}
+        save_json(REENTRY_FILE, reentry_data)
         increment_stat(message.chat.id, "bans")
         await message.reply(f"⛔ Пользователь {name} заблокирован.")
     except Exception as exc:
@@ -883,6 +1102,8 @@ async def unban_handler(message: types.Message):
         return
     try:
         await bot.unban_chat_member(message.chat.id, user_id, only_if_banned=True)
+        reentry_data.pop(f"{message.chat.id}:{user_id}", None)
+        save_json(REENTRY_FILE, reentry_data)
         await message.reply(f"✅ Пользователь {name} разблокирован.")
     except Exception as exc:
         await message.reply(f"Не удалось разблокировать пользователя: {exc}")
@@ -956,6 +1177,39 @@ async def all_messages_handler(message: types.Message):
     settings = settings_for(message.chat.id)
     user_id = message.from_user.id
 
+    if settings.get("antqr", True) and message.photo:
+        qr_values = await scan_qr_image(message.photo[-1].file_id)
+        risky = [value for value in qr_values if value.lower().startswith(("http://", "https://", "www.")) and suspicious_phishing_url(value)]
+        if risky:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            increment_stat(message.chat.id, "qr_phishing_triggers")
+            change_reputation(message.chat.id, user_id, -20, "qr_phishing")
+            await message.answer("🚨 QR-код содержит ссылку, похожую на фишинговую. Изображение удалено.")
+            return
+
+    if settings.get("antimalware", False) and message.document:
+        scan = await scan_file_with_virustotal(message.document.file_id, message.document.file_name)
+        if isinstance(scan, dict) and (scan["malicious"] > 0 or scan["suspicious"] > 0):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            increment_stat(message.chat.id, "malware_triggers")
+            change_reputation(message.chat.id, user_id, -10, "malware_file")
+            await message.answer("🦠 Файл получил опасные оценки антивирусных движков и удалён.")
+            return
+        if scan == "not_configured":
+            admin_report(message.chat.id, "⚠️ Антивирус включён, но не задан VIRUSTOTAL_API_KEY.")
+        elif scan == "too_large":
+            admin_report(message.chat.id, f"⚠️ Файл {message.document.file_name or ''} не проверен: превышен лимит 32 МБ.")
+
+        return
+    settings = settings_for(message.chat.id)
+    user_id = message.from_user.id
+
     if settings.get("antiphishing", True) and looks_like_phishing(message):
         try:
             await message.delete()
@@ -989,6 +1243,21 @@ async def all_messages_handler(message: types.Message):
         except Exception:
             await message.answer("🚫 Ссылки запрещены. Бот не смог выдать мут — проверь его права администратора.")
         return
+
+    if settings.get("context_moderation", True):
+        abusive, matched_terms = classify_contextual_abuse(text)
+        if abusive:
+            change_reputation(message.chat.id, user_id, -3, "contextual_abuse")
+            admin_report(message.chat.id, f"🧠 Возможная травля: пользователь {user_id}; совпадения: {', '.join(matched_terms)}. Проверьте контекст.")
+            increment_stat(message.chat.id, "context_flags")
+
+    if settings.get("ad_detection", True) and looks_like_ad(text):
+        change_reputation(message.chat.id, user_id, -2, "suspected_ad")
+        admin_report(message.chat.id, f"📢 Возможная реклама от {user_id}:\n{text[:700]}")
+        increment_stat(message.chat.id, "ad_flags")
+
+    if settings.get("moderator_assistant", True) and get_reputation(message.chat.id, user_id) < 25:
+        admin_report(message.chat.id, f"🤖 Помощник модератора: рейтинг пользователя {user_id} ниже 25/100. Рекомендация — проверить историю; автоматическое наказание не применяется.")
 
     flood_key = flood_content_key(message)
     if settings.get("antiflood", True) and flood_key and similar_to_recent(message.chat.id, user_id, flood_key):
