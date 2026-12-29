@@ -1589,12 +1589,15 @@ async def start_web_server():
 
 async def main():
     dp.message.outer_middleware(ChatTrackerMiddleware())
+    print("Запуск бота: инициализация...", flush=True)
     await start_web_server()
-    print(f"Web server started on port {PORT}")
-    print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.")
-    await notify_chats_about_restart()
+    print(f"Web server started on port {PORT}", flush=True)
+    print("Бот запущен. Новые системы модерации активны согласно настройкам каждого чата.", flush=True)
     asyncio.create_task(restore_expired_admin_mutes())
     asyncio.create_task(restore_expired_chat_controls())
+    print(f"Известных чатов для уведомления: {len(known_chats)}", flush=True)
+    await notify_chats_about_restart()
+    print("Запускаю Telegram polling...", flush=True)
     await dp.start_polling(bot)
 
 
