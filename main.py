@@ -415,8 +415,16 @@ async def enforce_owner_only_lock(chat_id, control):
         except Exception as exc:
             errors.append(f"{member.user.id}: {exc}")
     save_json(SETTINGS_FILE, chat_settings)
+    # Telegram may forbid demoting admins whose rank is equal to or above the bot.
+    # The lock itself must still activate: all_messages_handler deletes their
+    # messages while quiet/closed mode is active. Keep these as warnings only.
     if errors:
-        raise RuntimeError("Не удалось ограничить всех администраторов: " + "; ".join(errors))
+        print(
+            f"[ChatLock] Не удалось демонтировать некоторых администраторов в чате {chat_id}; "
+            f"их сообщения будут удаляться обработчиком: " + "; ".join(errors),
+            flush=True,
+        )
+    return errors
 
 
 async def set_chat_lock(chat_id, mode, duration=None):
@@ -429,7 +437,8 @@ async def set_chat_lock(chat_id, mode, duration=None):
     control["expires_at"] = time.time() + duration.total_seconds() if duration else None
     control.setdefault("locked_admins", {})
     save_json(SETTINGS_FILE, chat_settings)
-    await enforce_owner_only_lock(chat_id, control)
+    warnings = await enforce_owner_only_lock(chat_id, control)
+    return warnings
 
 
 async def unlock_chat(chat_id, automatic=False):
@@ -1357,8 +1366,14 @@ async def quiet_handler(message: types.Message):
         await message.reply("Минимальная длительность режима тишины — 30 секунд.")
         return
     try:
-        await set_chat_lock(message.chat.id, "quiet", duration)
-        await message.reply(f"🤫 Режим тишины включён на {label}. Администраторы смогут продолжать общение, чат откроется автоматически.")
+        warnings = await set_chat_lock(message.chat.id, "quiet", duration)
+        warning_text = (
+            f"\n⚠️ Не удалось понизить права {len(warnings)} администраторов. "
+            "Их сообщения будут автоматически удаляться; для полного запрета речи проверь, "
+            "что у бота есть право удалять сообщения."
+            if warnings else ""
+        )
+        await message.reply(f"🤫 Режим тишины включён на {label}. Писать может только владелец группы.{warning_text}")
     except Exception as exc:
         await message.reply(f"Не удалось включить режим тишины: {exc}")
 
@@ -1368,8 +1383,13 @@ async def close_chat_handler(message: types.Message):
     if not await require_admin(message):
         return
     try:
-        await set_chat_lock(message.chat.id, "closed")
-        await message.reply("🔒 Чат закрыт для обычных участников. Администраторы могут писать. Чтобы открыть чат, используй /открытьчат.")
+        warnings = await set_chat_lock(message.chat.id, "closed")
+        warning_text = (
+            f"\n⚠️ Не удалось понизить права {len(warnings)} администраторов. "
+            "Их сообщения будут автоматически удаляться; для этого у бота должно быть право удалять сообщения."
+            if warnings else ""
+        )
+        await message.reply(f"🔒 Чат закрыт. Писать может только владелец группы. Чтобы открыть чат, используй /открытьчат.{warning_text}")
     except Exception as exc:
         await message.reply(f"Не удалось закрыть чат: {exc}")
 
