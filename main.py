@@ -372,6 +372,53 @@ def chat_permissions_snapshot(permissions):
     }
 
 
+async def lock_administrator(chat_id, user_id, control):
+    """Temporarily demote and silence an admin so Telegram cannot bypass the chat lock."""
+    key = f"{chat_id}:{user_id}"
+    if key in admin_mutes:
+        # An existing timed admin mute owns this user's restoration lifecycle.
+        return
+    member = await bot.get_chat_member(chat_id, user_id)
+    if member.status == "creator" or member.status != "administrator":
+        return
+    if not getattr(member, "can_be_edited", False):
+        raise RuntimeError(
+            f"Бот не может ограничить администратора {user_id}: "
+            "нужен более высокий уровень прав в группе."
+        )
+    locked = control.setdefault("locked_admins", {})
+    if str(user_id) not in locked:
+        locked[str(user_id)] = {
+            "rights": admin_rights_snapshot(member),
+            "custom_title": getattr(member, "custom_title", None),
+        }
+        save_json(SETTINGS_FILE, chat_settings)
+    await bot.promote_chat_member(
+        chat_id=chat_id,
+        user_id=user_id,
+        **{field: False for field in ADMIN_RIGHT_FIELDS},
+    )
+    await bot.restrict_chat_member(chat_id, user_id, permissions=no_send_permissions())
+
+
+async def enforce_owner_only_lock(chat_id, control):
+    """Lock regular members and every editable administrator except the chat creator."""
+    await bot.set_chat_permissions(chat_id, permissions=no_send_permissions())
+    admins = await bot.get_chat_administrators(chat_id)
+    bot_user = await bot.get_me()
+    errors = []
+    for member in admins:
+        if member.status == "creator" or member.user.id == bot_user.id:
+            continue
+        try:
+            await lock_administrator(chat_id, member.user.id, control)
+        except Exception as exc:
+            errors.append(f"{member.user.id}: {exc}")
+    save_json(SETTINGS_FILE, chat_settings)
+    if errors:
+        raise RuntimeError("Не удалось ограничить всех администраторов: " + "; ".join(errors))
+
+
 async def set_chat_lock(chat_id, mode, duration=None):
     settings = settings_for(chat_id)
     control = settings.setdefault("chat_control", {"mode": "open", "permissions": None, "expires_at": None})
@@ -380,8 +427,9 @@ async def set_chat_lock(chat_id, mode, duration=None):
         control["permissions"] = chat_permissions_snapshot(chat.permissions)
     control["mode"] = mode
     control["expires_at"] = time.time() + duration.total_seconds() if duration else None
+    control.setdefault("locked_admins", {})
     save_json(SETTINGS_FILE, chat_settings)
-    await bot.set_chat_permissions(chat_id, permissions=no_send_permissions())
+    await enforce_owner_only_lock(chat_id, control)
 
 
 async def unlock_chat(chat_id, automatic=False):
@@ -392,7 +440,13 @@ async def unlock_chat(chat_id, automatic=False):
     saved = control.get("permissions")
     permissions = ChatPermissions(**saved) if saved else full_permissions()
     await bot.set_chat_permissions(chat_id, permissions=permissions)
-    settings["chat_control"] = {"mode": "open", "permissions": None, "expires_at": None}
+    locked_admins = dict(control.get("locked_admins", {}))
+    for user_id_text, record in locked_admins.items():
+        try:
+            await restore_admin_rights(chat_id, int(user_id_text), record)
+        except Exception as exc:
+            print(f"Не удалось восстановить администратора {user_id_text} после блокировки чата: {exc}", flush=True)
+    settings["chat_control"] = {"mode": "open", "permissions": None, "expires_at": None, "locked_admins": {}}
     save_json(SETTINGS_FILE, chat_settings)
     if automatic:
         try:
@@ -677,6 +731,10 @@ async def restore_expired_admin_mutes():
             try:
                 chat_id = int(record["chat_id"])
                 user_id = int(record["user_id"])
+                control = settings_for(chat_id).get("chat_control", {})
+                if control.get("mode") != "open":
+                    # Keep timed admin mutes pending until the chat is reopened.
+                    continue
                 await restore_admin_rights(chat_id, user_id, record)
                 admin_mutes.pop(key, None)
                 save_admin_mutes()
@@ -1486,10 +1544,32 @@ async def all_messages_handler(message: types.Message):
         return
     sender_is_admin = await is_admin(message.chat.id, message.from_user.id)
     text = message.text or message.caption or ""
-    if text.startswith("/"):
-        return
     settings = settings_for(message.chat.id)
     user_id = message.from_user.id
+
+    # In quiet/closed mode only the actual chat creator may speak.
+    control = settings.get("chat_control", {})
+    if control.get("mode") in ("quiet", "closed"):
+        try:
+            member = await bot.get_chat_member(message.chat.id, user_id)
+            if member.status != "creator":
+                await message.delete()
+                if member.status == "administrator":
+                    try:
+                        await lock_administrator(message.chat.id, user_id, control)
+                    except Exception as exc:
+                        print(f"Не удалось дополнительно ограничить администратора {user_id} во время блокировки: {exc}", flush=True)
+                return
+        except Exception as exc:
+            print(f"Не удалось проверить автора сообщения во время блокировки чата: {exc}", flush=True)
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            return
+
+    if text.startswith("/"):
+        return
 
     if settings.get("antqr", True) and message.photo:
         qr_values = await scan_qr_image(message.photo[-1].file_id)
