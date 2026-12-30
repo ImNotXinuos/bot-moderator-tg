@@ -1376,7 +1376,18 @@ async def close_chat_handler(message: types.Message):
 
 @dp.message(Command("открытьчат", "openchat"))
 async def open_chat_handler(message: types.Message):
-    if not await require_admin(message):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эту команду нужно использовать в группе.")
+        return
+    if not message.from_user:
+        return
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+    except Exception:
+        await message.reply("Не удалось проверить владельца чата.")
+        return
+    if member.status != "creator":
+        await message.reply("Открыть чат после режима тишины или блокировки может только владелец группы.")
         return
     try:
         if await unlock_chat(message.chat.id):
