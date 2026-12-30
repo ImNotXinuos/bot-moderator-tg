@@ -190,9 +190,26 @@ async def require_admin(message):
         member = None
     if member and member.status == "creator":
         return True
-    if member and member.status == "administrator" and getattr(member, "can_manage_chat", False):
-        return True
-    await message.reply("Эта команда доступна владельцу группы и администраторам с правом управления чатом. Для блокировки/мута участников используй отдельные команды модерации.")
+    if member and member.status == "administrator":
+        # Telegram's can_manage_chat is a broad implied flag and may also be
+        # true for admins who only have can_restrict_members. Do not use it
+        # as the gate for bot configuration commands.
+        management_rights = (
+            "can_change_info",
+            "can_delete_messages",
+            "can_invite_users",
+            "can_pin_messages",
+            "can_manage_topics",
+            "can_manage_video_chats",
+            "can_post_messages",
+            "can_edit_messages",
+            "can_post_stories",
+            "can_edit_stories",
+            "can_delete_stories",
+        )
+        if any(getattr(member, right, False) for right in management_rights):
+            return True
+    await message.reply("Эта команда доступна владельцу группы и администраторам с отдельными правами управления чатом. Одного права блокировать участников недостаточно.")
     return False
 
 
