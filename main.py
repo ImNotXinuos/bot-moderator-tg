@@ -1546,7 +1546,7 @@ async def change_member_role(message, role):
             await message.reply("Этот пользователь не состоит в группе.")
             return
         if not getattr(target, "can_be_edited", False) and target.status == "administrator":
-            await message.reply("Telegram не позволяет боту изменять права этого администратора. Подними бота выше него в списке администраторов.")
+            await message.reply("⚠️ Telegram не разрешает боту изменять права этого администратора (can_be_edited=False). Порядок в списке администраторов это не исправит. Попроси владельца группы снять ему права вручную, после этого выдай нужную роль командой /модер или /админ.")
             return
 
         if role == "remove":
