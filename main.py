@@ -1509,6 +1509,99 @@ async def allow_links_handler(message: types.Message):
         await message.reply("🔓 Ссылки разрешены.")
 
 
+
+async def change_member_role(message, role):
+    """Выдаёт или снимает админские права; команды доступны только создателю чата."""
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эту команду нужно использовать в группе.")
+        return
+    if not message.from_user:
+        return
+    try:
+        actor = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        bot_member = await bot.get_chat_member(message.chat.id, (await bot.get_me()).id)
+    except Exception as exc:
+        await message.reply(f"Не удалось проверить права: {exc}")
+        return
+    if actor.status != "creator":
+        await message.reply("Выдавать и снимать администраторские права этой командой может только владелец группы.")
+        return
+    if bot_member.status != "administrator" or not getattr(bot_member, "can_promote_members", False):
+        await message.reply("Боту нужно выдать право «Добавление администраторов».")
+        return
+
+    user_id, name = await resolve_target(message)
+    if not user_id:
+        await message.reply("Ответь командой на сообщение участника или укажи его @username (пользователь должен быть ранее замечен ботом) либо ID.")
+        return
+    if user_id == message.from_user.id:
+        await message.reply("Нельзя менять собственные права этой командой.")
+        return
+    try:
+        target = await bot.get_chat_member(message.chat.id, user_id)
+        if target.status == "creator":
+            await message.reply("Нельзя изменить права владельца группы.")
+            return
+        if target.status == "left" or target.status == "kicked":
+            await message.reply("Этот пользователь не состоит в группе.")
+            return
+        if not getattr(target, "can_be_edited", False) and target.status == "administrator":
+            await message.reply("Telegram не позволяет боту изменять права этого администратора. Подними бота выше него в списке администраторов.")
+            return
+
+        if role == "remove":
+            if target.status != "administrator":
+                await message.reply("У пользователя нет администраторских прав.")
+                return
+            await bot.promote_chat_member(
+                chat_id=message.chat.id,
+                user_id=user_id,
+                **{field: False for field in ADMIN_RIGHT_FIELDS},
+            )
+            await message.reply(f"✅ С пользователя {name} сняты права администратора.")
+            return
+
+        rights = {
+            "is_anonymous": False,
+            "can_manage_chat": role == "admin",
+            "can_delete_messages": True,
+            "can_manage_video_chats": False,
+            "can_restrict_members": True,
+            "can_promote_members": False,
+            "can_change_info": role == "admin",
+            "can_invite_users": role == "admin",
+            "can_post_messages": False,
+            "can_edit_messages": False,
+            "can_pin_messages": role == "admin",
+            "can_manage_topics": role == "admin",
+        }
+        await bot.promote_chat_member(chat_id=message.chat.id, user_id=user_id, **rights)
+        title = "Админ" if role == "admin" else "Модер"
+        await bot.set_chat_administrator_custom_title(
+            chat_id=message.chat.id,
+            user_id=user_id,
+            custom_title=title,
+        )
+        await message.reply(f"✅ Пользователю {name} выданы права {'администратора' if role == 'admin' else 'модератора'}. Звание в Telegram: «{title}».")
+    except Exception as exc:
+        await message.reply(f"Не удалось изменить права пользователя: {exc}")
+
+
+@dp.message(Command("модер"))
+async def grant_moderator_handler(message: types.Message):
+    await change_member_role(message, "moderator")
+
+
+@dp.message(Command("админ"))
+async def grant_admin_handler(message: types.Message):
+    await change_member_role(message, "admin")
+
+
+@dp.message(Command("снятьмодер", "снятьадмин"))
+async def remove_admin_role_handler(message: types.Message):
+    await change_member_role(message, "remove")
+
+
 @dp.message(Command("ban", "бан"))
 async def ban_handler(message: types.Message):
     if not await require_moderator(message):
