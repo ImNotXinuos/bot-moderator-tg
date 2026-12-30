@@ -1656,6 +1656,22 @@ async def mute_handler(message: types.Message):
         await message.reply("Минимальная длительность мута — 30 секунд.")
         return
     try:
+        # Проверяем, что ID действительно относится к участнику этой группы.
+        # Username-кэш может быть устаревшим, а Telegram для отсутствующих
+        # или некорректных участников часто возвращает PARTICIPANT_ID_INVALID.
+        member = await bot.get_chat_member(message.chat.id, user_id)
+        if member.status in ("left", "kicked"):
+            await message.reply("❌ Этот пользователь сейчас не состоит в чате. Укажи его актуальный ID или ответь на его сообщение в группе.")
+            return
+        if member.status == "creator":
+            await message.reply("❌ Нельзя выдать мут владельцу чата.")
+            return
+
+        bot_member = await bot.get_chat_member(message.chat.id, (await bot.get_me()).id)
+        if bot_member.status != "administrator" or not getattr(bot_member, "can_restrict_members", False):
+            await message.reply("❌ У бота нет права «Блокировка участников / Ограничение участников».")
+            return
+
         await mute_administrator(message.chat.id, user_id, duration)
         increment_stat(message.chat.id, "mutes")
         await message.reply(
@@ -1663,7 +1679,11 @@ async def mute_handler(message: types.Message):
             " Если это был администратор, его прежние права будут автоматически восстановлены после окончания мута."
         )
     except Exception as exc:
-        await message.reply(f"Не удалось выдать мут: {exc}")
+        error = str(exc)
+        if "PARTICIPANT_ID_INVALID" in error:
+            await message.reply("❌ Telegram не нашёл этого пользователя среди участников чата. Возможно, ID/@username устарел или человек уже вышел. Ответь командой на его свежее сообщение в группе.")
+        else:
+            await message.reply(f"Не удалось выдать мут: {error}")
 
 
 @dp.message(Command("unmute", "размут"))
