@@ -178,13 +178,41 @@ async def is_admin(chat_id, user_id):
 
 
 async def require_admin(message):
+    """General bot settings are reserved for the owner and chat managers."""
     if message.chat.type not in ("group", "supergroup"):
         await message.reply("Эту команду нужно использовать в группе.")
         return False
-    if not message.from_user or not await is_admin(message.chat.id, message.from_user.id):
-        await message.reply("Эта команда доступна только администраторам группы.")
+    if not message.from_user:
         return False
-    return True
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+    except Exception:
+        member = None
+    if member and member.status == "creator":
+        return True
+    if member and member.status == "administrator" and getattr(member, "can_manage_chat", False):
+        return True
+    await message.reply("Эта команда доступна владельцу группы и администраторам с правом управления чатом. Для блокировки/мута участников используй отдельные команды модерации.")
+    return False
+
+
+async def require_moderator(message):
+    """Ban/mute commands are available to admins explicitly granted restriction rights."""
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("Эту команду нужно использовать в группе.")
+        return False
+    if not message.from_user:
+        return False
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+    except Exception:
+        member = None
+    if member and member.status == "creator":
+        return True
+    if member and member.status == "administrator" and getattr(member, "can_restrict_members", False):
+        return True
+    await message.reply("Эта команда доступна только владельцу группы или модератору с правом блокировки участников.")
+    return False
 
 
 def increment_stat(chat_id, key, amount=1):
@@ -1479,7 +1507,7 @@ async def allow_links_handler(message: types.Message):
 
 @dp.message(Command("ban", "бан"))
 async def ban_handler(message: types.Message):
-    if not await require_admin(message):
+    if not await require_moderator(message):
         return
     user_id, name = await resolve_target(message)
     if not user_id:
@@ -1497,7 +1525,7 @@ async def ban_handler(message: types.Message):
 
 @dp.message(Command("unban", "разбан"))
 async def unban_handler(message: types.Message):
-    if not await require_admin(message):
+    if not await require_moderator(message):
         return
     user_id, name = await resolve_target(message)
     if not user_id:
@@ -1514,7 +1542,7 @@ async def unban_handler(message: types.Message):
 
 @dp.message(Command("mute", "мут"))
 async def mute_handler(message: types.Message):
-    if not await require_admin(message):
+    if not await require_moderator(message):
         return
     user_id, name = await resolve_target(message)
     if not user_id:
@@ -1543,7 +1571,7 @@ async def mute_handler(message: types.Message):
 
 @dp.message(Command("unmute", "размут"))
 async def unmute_handler(message: types.Message):
-    if not await require_admin(message):
+    if not await require_moderator(message):
         return
     user_id, name = await resolve_target(message)
     if not user_id:
